@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Lumen{% endblock %} · Lumen</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="{{ url_for('index') }}"><span class="dot"></span> Lumen</a>
+  <nav>
+    {% if g.user %}
+      <a href="{{ url_for('dashboard') }}">概览</a>
+      <a href="{{ url_for('notes') }}">笔记</a>
+      <a href="{{ url_for('files') }}">文件</a>
+      <a href="{{ url_for('settings') }}">设置</a>
+      {% if g.user['role'] == 'owner' %}<a href="{{ url_for('admin') }}">管理</a>{% endif %}
+      <span class="who">{{ g.user['username'] }}</span>
+      <form method="post" action="{{ url_for('logout') }}" class="inline">
+        <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+        <button class="link" type="submit">退出</button>
+      </form>
+    {% else %}
+      <a href="{{ url_for('login') }}">登录</a>
+      <a class="pill" href="{{ url_for('register') }}">注册</a>
+    {% endif %}
+  </nav>
+</header>
+<main class="wrap">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for cat, msg in messages %}
+      <div class="flash {{ cat }}">{{ msg }}</div>
+    {% endfor %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</main>
+<footer class="foot">Lumen v{{ app_version }} · personal workspace</footer>
+</body>
+</html>

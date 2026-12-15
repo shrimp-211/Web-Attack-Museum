@@ -1,0 +1,24 @@
+[Unit]
+Description=Full-Port Hybrid Honeypot core
+After=network-online.target hp-net.service
+Wants=network-online.target
+Requires=hp-net.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/honeypot
+Environment=HP_HOME=/opt/honeypot
+Environment=HP_DATA=/var/lib/honeypot
+Environment=HP_PCAP_DIR=/var/lib/hp-pcap
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/opt/honeypot/config/ai.env
+ExecStart=/opt/honeypot/venv/bin/python -m hp
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+NoNewPrivileges=no
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

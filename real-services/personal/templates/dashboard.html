@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}概览{% endblock %}
+{% block content %}
+<div class="pagehead">
+  <div>
+    <p class="eyebrow">OVERVIEW</p>
+    <h1>你好，{{ g.user['username'] }}</h1>
+    <p class="muted">这是你的个人工作台。</p>
+  </div>
+  <a class="button" href="{{ url_for('note_new') }}">新建笔记</a>
+</div>
+<div class="stats">
+  <div class="stat"><span>笔记</span><strong>{{ notes }}</strong></div>
+  <div class="stat"><span>文件</span><strong>{{ files['n'] }}</strong></div>
+  <div class="stat"><span>占用空间</span><strong>{{ (files['s'] / 1024 / 1024) | round(1) }} MB</strong></div>
+  <div class="stat"><span>角色</span><strong>{{ g.user['role'] }}</strong></div>
+</div>
+<section class="panel">
+  <h2>最近活动</h2>
+  {% if recent %}
+  <table>
+    <tr><th>时间</th><th>动作</th><th>详情</th><th>来源</th></tr>
+    {% for r in recent %}
+    <tr><td class="mono">{{ r['ts'] }}</td><td>{{ r['action'] }}</td>
+        <td>{{ r['detail'] }}</td><td class="mono">{{ r['ip'] }}</td></tr>
+    {% endfor %}
+  </table>
+  {% else %}<p class="muted">暂无活动记录。</p>{% endif %}
+</section>
+{% endblock %}

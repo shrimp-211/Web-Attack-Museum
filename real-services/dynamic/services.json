@@ -1,0 +1,116 @@
+[
+  {
+    "service": "ssh",
+    "image": "hp-dyn-ssh:1.0",
+    "container_port": 22,
+    "protocol": "tcp",
+    "memory": "96m",
+    "cpus": 0.5,
+    "pids": 128,
+    "caps": [
+      "NET_BIND_SERVICE",
+      "SETUID",
+      "SETGID",
+      "CHOWN",
+      "DAC_OVERRIDE",
+      "FOWNER"
+    ],
+    "volumes": [
+      "/var/lib/hp-dynamic-auth:/var/log/hp-auth:rw"
+    ],
+    "env": {},
+    "command": [],
+    "ttl": 1800,
+    "pinned": false,
+    "readiness_timeout": 30,
+    "description": "Real OpenSSH server with synthetic users and a PAM hook that captures attempted passwords to the host auth log."
+  },
+  {
+    "service": "http",
+    "image": "hp-dyn-http:1.0",
+    "container_port": 80,
+    "protocol": "tcp",
+    "memory": "64m",
+    "cpus": 0.25,
+    "pids": 64,
+    "caps": [],
+    "volumes": [],
+    "env": {},
+    "command": [],
+    "ttl": 1800,
+    "pinned": false,
+    "readiness_timeout": 15,
+    "description": "Static nginx corporate intranet page on 80/tcp. No authentication; a plain HTTP backend for the dynamic proxy."
+  },
+  {
+    "service": "ftp",
+    "image": "hp-dyn-ftp:1.0",
+    "container_port": 21,
+    "protocol": "tcp",
+    "memory": "64m",
+    "cpus": 0.25,
+    "pids": 64,
+    "caps": [
+      "NET_BIND_SERVICE",
+      "SETUID",
+      "SETGID",
+      "CHOWN",
+      "DAC_OVERRIDE",
+      "FOWNER",
+      "SYS_CHROOT"
+    ],
+    "volumes": [
+      "/var/lib/hp-dynamic-auth:/var/log/hp-auth:rw"
+    ],
+    "env": {},
+    "command": [],
+    "ttl": 1800,
+    "pinned": false,
+    "readiness_timeout": 15,
+    "description": "Real vsftpd server with synthetic users and a PAM hook that captures attempted passwords. Passive data range 30000-30009; SYS_CHROOT is required for vsftpd's chroot jails."
+  },
+  {
+    "service": "redis",
+    "image": "redis:7-alpine",
+    "container_port": 6379,
+    "protocol": "tcp",
+    "memory": "64m",
+    "cpus": 0.25,
+    "pids": 32,
+    "caps": [],
+    "volumes": [],
+    "env": {},
+    "command": [
+      "/usr/local/bin/redis-server",
+      "--save",
+      "",
+      "--appendonly",
+      "no",
+      "--maxmemory",
+      "48mb",
+      "--maxmemory-policy",
+      "allkeys-lru"
+    ],
+    "ttl": 1800,
+    "pinned": false,
+    "readiness_timeout": 10,
+    "description": "Unauthenticated, memory-only Redis 7 backend. The absolute-path command skips the upstream entrypoint privilege drop so it runs without extra capabilities."
+  },
+  {
+    "service": "mqtt",
+    "image": "hp-dyn-mqtt:1.0",
+    "container_port": 1883,
+    "protocol": "tcp",
+    "memory": "64m",
+    "cpus": 0.25,
+    "pids": 32,
+    "caps": [],
+    "volumes": [],
+    "env": {},
+    "command": [],
+    "ttl": 1800,
+    "pinned": false,
+    "readiness_timeout": 10,
+    "description": "Real Mosquitto 2 MQTT broker with anonymous access and stdout logging, listening on 1883/tcp."
+  }
+]

@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}管理{% endblock %}
+{% block content %}
+<div class="pagehead"><div><p class="eyebrow">ADMIN</p><h1>实例管理</h1>
+  <p class="muted">仅实例所有者可见。</p></div></div>
+<section class="panel">
+  <h2>用户</h2>
+  <table>
+    <tr><th>ID</th><th>用户名</th><th>邮箱</th><th>角色</th><th>状态</th><th></th></tr>
+    {% for u in users %}
+    <tr><td>{{ u['id'] }}</td><td>{{ u['username'] }}</td><td>{{ u['email'] }}</td>
+        <td>{{ u['role'] }}</td>
+        <td>{% if u['disabled'] %}<span class="tag danger">已停用</span>{% else %}<span class="tag">正常</span>{% endif %}</td>
+        <td>{% if u['id'] != g.user['id'] %}
+          <form method="post" action="{{ url_for('admin_toggle', user_id=u['id']) }}" class="inline">
+            <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+            <button class="link" type="submit">{{ '启用' if u['disabled'] else '停用' }}</button>
+          </form>{% endif %}</td></tr>
+    {% endfor %}
+  </table>
+</section>
+<section class="panel">
+  <h2>审计日志</h2>
+  <table>
+    <tr><th>时间</th><th>用户</th><th>动作</th><th>详情</th><th>IP</th></tr>
+    {% for l in logs %}
+    <tr><td class="mono">{{ l['ts'] }}</td><td>{{ l['user_id'] or '—' }}</td>
+        <td>{{ l['action'] }}</td><td>{{ l['detail'] }}</td><td class="mono">{{ l['ip'] }}</td></tr>
+    {% endfor %}
+  </table>
+</section>
+{% endblock %}

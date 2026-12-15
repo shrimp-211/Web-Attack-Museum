@@ -1,0 +1,16 @@
+[Unit]
+Description=Honeypot full-port nftables redirection
+After=network-online.target
+Wants=network-online.target
+Before=hp-core.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=HP_HOME=/opt/honeypot
+ExecStart=/opt/honeypot/scripts/hp-net.sh start
+ExecStop=/opt/honeypot/scripts/hp-net.sh stop
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

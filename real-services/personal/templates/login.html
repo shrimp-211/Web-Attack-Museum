@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}登录{% endblock %}
+{% block content %}
+<div class="auth">
+  <h1>登录 Lumen</h1>
+  <p class="muted">使用你的账号继续。</p>
+  <form method="post" action="{{ url_for('login', next=request.args.get('next', '')) }}">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <label>用户名<input name="username" autocomplete="username" required autofocus></label>
+    <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="button" type="submit">登录</button>
+  </form>
+  <p class="muted small">还没有账号？<a href="{{ url_for('register') }}">注册</a></p>
+</div>
+{% endblock %}

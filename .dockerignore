@@ -1,0 +1,11 @@
+venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+tests/
+real-services/
+data/
+config/settings.json
+config/ai.env
+config/*.key
+*.tar.gz

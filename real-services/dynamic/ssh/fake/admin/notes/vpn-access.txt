@@ -1,0 +1,9 @@
+Corp VPN access (synthetic honeypot data)
+==========================================
+Gateway : vpn.corp.local
+Profile : /home/admin/notes/corp-vpn.ovpn
+Username: vpn-admin
+Password: HPLAB-VPN-2026!
+Backup  : vpn-backup / HPLAB-BACKUP-2026!
+
+Note: rotate after Q1 maintenance window.

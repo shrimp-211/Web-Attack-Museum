@@ -1,0 +1,65 @@
+{
+  "admin_ssh_port": 22,
+  "tcp_proxy_port": 10101,
+  "udp_proxy_port": 10102,
+  "net_interface": "eth0",
+  "public_ip": "203.0.113.10",
+  "reserved_ports": [65530, 65531, 65532, 65533, 8099],
+  "dedicated_app_ports": [49, 1433, 1521],
+  "ssh_direct_ports": [2222, 830],
+  "ftp_pasv_ports": [50000, 50100],
+  "persona_pin": null,
+  "limits": {
+    "global_sessions": 500,
+    "per_ip_sessions": 100,
+    "idle_timeout": 180,
+    "handshake_timeout": 25,
+    "max_line": 8192,
+    "max_http_body": 0,
+    "per_ip_rate": 240,
+    "per_ip_port_rate": 30
+  },
+  "web": {
+    "host": "127.0.0.1",
+    "port": 65531,
+    "token": ""
+  },
+  "auth": {
+    "success_probability": 0.35,
+    "honeytoken_always_succeeds": true,
+    "single_password_per_ip_service": true,
+    "per_service": {}
+  },
+  "dynamic_backends": {
+    "enabled": true,
+    "max_running": 6,
+    "max_pinned": 2,
+    "pin_hot": true,
+    "ttl": 1800,
+    "start_timeout": 20,
+    "auth_log": "/var/lib/hp-dynamic-auth/auth.jsonl",
+    "auto_pull": false
+  },
+  "capture": {
+    "pcap": true,
+    "full": true
+  },
+  "metrics_port": 9101,
+  "dynamic_route_ttl": 300,
+  "retention_days": 0,
+  "maintenance_interval": 30,
+  "env_type_rotation": true,
+  "llm_unknown": {
+    "enabled": true,
+    "model": "gpt-4o-mini",
+    "timeout": 6.0,
+    "max_calls_per_minute": 10,
+    "max_calls_per_day": 500,
+    "max_response_bytes": 2048,
+    "max_prefix_bytes": 256,
+    "max_turns": 1,
+    "allow_server_first": false,
+    "offline_fallback": true,
+    "cache_ttl": 86400
+  }
+}

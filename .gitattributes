@@ -1,0 +1,7 @@
+# Keep text files LF on all platforms; binaries untouched.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
+*.zip binary
+*.gz binary

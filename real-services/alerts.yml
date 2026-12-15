@@ -1,0 +1,99 @@
+groups:
+  - name: honeypot
+    rules:
+      - alert: TargetDown
+        expr: up == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.job }} target down"
+          description: "{{ $labels.instance }} has been down for 2m"
+      - alert: HoneypotCoreDown
+        expr: up{job="hp-core"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Honeypot core metrics unavailable"
+      - alert: HoneypotEventQueueBacklog
+        expr: hp_events_queue > 1000
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Honeypot event queue backlog"
+          description: "queue={{ $value }}"
+      - alert: HoneypotDroppedEvents
+        expr: increase(hp_events_dropped_total[5m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Honeypot dropped events"
+      - alert: HighMemoryUsage
+        expr: (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 0.9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host memory usage > 90%"
+      - alert: DiskSpaceLow
+        expr: node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"} < 0.10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Root filesystem < 10% free"
+      - alert: RealServiceDown
+        expr: up{job=~"gitea|grafana"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Real backend service down: {{ $labels.job }}"
+      - alert: DedicatedBackendDown
+        expr: probe_success{job="hp-backends-tcp"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Dedicated backend unreachable: {{ $labels.service }}"
+          description: "{{ $labels.instance }} TCP probe failed for 2m"
+      - alert: DedicatedBackendSlow
+        expr: probe_duration_seconds{job="hp-backends-tcp"} > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dedicated backend slow: {{ $labels.service }}"
+          description: "probe took {{ $value }}s"
+      - alert: BackendAuthFailureSpike
+        expr: increase(hp_real_auth_total{result="failure"}[5m]) > 50
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Auth failure spike on {{ $labels.service }}"
+          description: "{{ $value }} failures in 5m"
+      - alert: HoneypotBackendDown
+        expr: hp_backend_up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "hp-core cannot reach {{ $labels.service }}"
+      - alert: DynamicBackendStartErrors
+        expr: increase(hp_dyn_backend_errors_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dynamic real backend start/readiness errors"
+          description: "{{ $value }} new errors in 5m"
+      - alert: DynamicBackendPinnedLost
+        expr: hp_dyn_backends_pinned > 0 and hp_dyn_backends_running == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Pinned real backends are not running"

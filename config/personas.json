@@ -1,0 +1,317 @@
+[
+  {
+    "id": "P-HOMELAB",
+    "name": "homelab-01",
+    "env_type": "家庭实验室 / 小型自托管环境",
+    "hostname": "homelab-01",
+    "domain": "home.lan",
+    "network": "10.10.10.0/24",
+    "os": {"name": "Ubuntu", "version": "22.04.4 LTS", "kernel": "5.15.0-105-generic", "arch": "x86_64"},
+    "shell_mode": "posix",
+    "motd": "Welcome to Ubuntu 22.04.4 LTS (GNU/Linux 5.15.0-105-generic x86_64)\n\n * Documentation:  https://help.ubuntu.com\n * Management:     https://landscape.canonical.com\n * Support:        https://ubuntu.com/pro\n\n  System information as of {time}\n\n  System load:  0.08               Processes:             214\n  Usage of /:   38.1% of 117.48GB   Users logged in:       1\n  Memory usage: 42%                IPv4 address for eth0: 10.10.10.10\n  Swap usage:   0%\n\n * Super-optimized for small spaces - read how we shrank the memory\n   footprint of MicroK8s to make it the smallest full K8s around.\n\nLast login: {last_login} from 10.10.10.100\n",
+    "ssh_banner": "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6",
+    "http_server": "nginx/1.18.0 (Ubuntu)",
+    "users": [
+      {"name": "admin", "password": "S3cr3t-H0me!", "uid": 1000, "gid": 1000, "groups": ["admin", "sudo", "docker"], "home": "/home/admin", "shell": "/bin/bash", "desc": "Homelab Administrator"},
+      {"name": "dev", "password": "dev12345", "uid": 1001, "gid": 1001, "groups": ["dev", "docker"], "home": "/home/dev", "shell": "/bin/bash", "desc": "Developer"},
+      {"name": "backup", "password": "B@ckup2024", "uid": 1002, "gid": 1002, "groups": ["backup"], "home": "/home/backup", "shell": "/bin/sh", "desc": "Backup Service"},
+      {"name": "mysql", "password": "sqlpass#2023", "uid": 105, "gid": 108, "groups": ["mysql"], "home": "/nonexistent", "shell": "/usr/sbin/nologin", "desc": "MySQL Server"}
+    ],
+    "hosts": [
+      {"ip": "10.10.10.1", "hostname": "router.lan", "role": "Gateway / DHCP / DNS forwarder", "os": "OpenWrt 23.05"},
+      {"ip": "10.10.10.10", "hostname": "homelab-01", "role": "Docker host / self-hosted services", "os": "Ubuntu 22.04"},
+      {"ip": "10.10.10.20", "hostname": "nas-01", "role": "Synology NAS / backups", "os": "DSM 7.2"},
+      {"ip": "10.10.10.30", "hostname": "pi-hole", "role": "DNS / ad blocking", "os": "Debian 12"},
+      {"ip": "10.10.10.40", "hostname": "camera-01", "role": "IP camera", "os": "Embedded Linux"},
+      {"ip": "10.10.10.100", "hostname": "desk-win", "role": "Workstation", "os": "Windows 11 Pro"}
+    ],
+    "services": [
+      {"port": 21, "protocol": "tcp", "service": "ftp", "product": "vsftpd", "version": "3.0.5"},
+      {"port": 22, "protocol": "tcp", "service": "ssh", "product": "OpenSSH", "version": "8.9p1 Ubuntu-3ubuntu0.6"},
+      {"port": 80, "protocol": "tcp", "service": "http", "product": "nginx", "version": "1.18.0"},
+      {"port": 443, "protocol": "tcp", "service": "https", "product": "nginx", "version": "1.18.0"},
+      {"port": 1883, "protocol": "tcp", "service": "mqtt", "product": "mosquitto", "version": "2.0.11"},
+      {"port": 3000, "protocol": "tcp", "service": "http", "product": "grafana", "version": "10.2.3"},
+      {"port": 3306, "protocol": "tcp", "service": "mysql", "product": "MySQL", "version": "8.0.36"},
+      {"port": 5000, "protocol": "tcp", "service": "http", "product": "docker-registry", "version": "2.8.3"},
+      {"port": 6379, "protocol": "tcp", "service": "redis", "product": "Redis", "version": "7.0.15"},
+      {"port": 8006, "protocol": "tcp", "service": "https", "product": "proxmox", "version": "8.1.4"},
+      {"port": 8080, "protocol": "tcp", "service": "http", "product": "tomcat", "version": "9.0.58"},
+      {"port": 8123, "protocol": "tcp", "service": "http", "product": "home-assistant", "version": "2024.1.3"},
+      {"port": 9000, "protocol": "tcp", "service": "http", "product": "minio", "version": "RELEASE.2023-12-20"},
+      {"port": 9090, "protocol": "tcp", "service": "http", "product": "prometheus", "version": "2.48.1"},
+      {"port": 25565, "protocol": "tcp", "service": "minecraft", "product": "Paper", "version": "1.20.4"}
+    ],
+    "http_apps": [
+      {"port": 80, "app": "nginx", "path": "/", "title": "homelab-01"},
+      {"port": 80, "app": "gitea", "path": "/gitea/", "title": "Gitea"},
+      {"port": 80, "app": "phpmyadmin", "path": "/phpmyadmin/", "title": "phpMyAdmin"},
+      {"port": 443, "app": "vaultwarden", "path": "/", "title": "Vaultwarden"},
+      {"port": 3000, "app": "grafana", "path": "/", "title": "Grafana"},
+      {"port": 5000, "app": "registry", "path": "/", "title": "Docker Registry"},
+      {"port": 8006, "app": "proxmox", "path": "/", "title": "Proxmox Virtual Environment"},
+      {"port": 8080, "app": "tomcat", "path": "/", "title": "Tomcat Manager"},
+      {"port": 8123, "app": "homeassistant", "path": "/", "title": "Home Assistant"},
+      {"port": 9000, "app": "minio", "path": "/", "title": "MinIO Console"},
+      {"port": 9090, "app": "prometheus", "path": "/", "title": "Prometheus"},
+      {"port": 32400, "app": "jellyfin", "path": "/", "title": "Jellyfin"}
+    ],
+    "dns": {
+      "homelab-01.home.lan": "10.10.10.10",
+      "nas-01.home.lan": "10.10.10.20",
+      "pi-hole.home.lan": "10.10.10.30",
+      "router.lan": "10.10.10.1",
+      "vault.home.lan": "10.10.10.10",
+      "git.home.lan": "10.10.10.10",
+      "grafana.home.lan": "10.10.10.10",
+      "mqtt.home.lan": "10.10.10.10"
+    },
+    "shares": [{"name": "backup", "path": "/volume1/backup", "comment": "Nightly backups"}],
+    "db": {
+      "name": "homelab_db",
+      "users": [
+        {"user": "root", "password": "R00t-SQL!2023", "host": "localhost"},
+        {"user": "gitea", "password": "gitea_db_pw_2024", "host": "localhost"},
+        {"user": "vaultwarden", "password": "vw_db_2024!x", "host": "localhost"}
+      ],
+      "tables": ["users", "projects", "backups", "settings", "audit_logs"]
+    },
+    "presence": {
+      "processes": [
+        "dockerd", "containerd", "nginx", "mysqld", "redis-server", "mosquitto",
+        "gitea", "vaultwarden", "grafana-server", "prometheus", "home-assistant", "minio"
+      ],
+      "docker_containers": [
+        "gitea/gitea:1.21", "vaultwarden/server:1.30", "grafana/grafana:10.2.3",
+        "prom/prometheus:v2.48.1", "nocodb/nocodb:0.202", "minio/minio:latest",
+        "homeassistant/home-assistant:stable", "itzg/minecraft-server:java17"
+      ]
+    }
+  },
+  {
+    "id": "P-CORP",
+    "name": "DC01",
+    "env_type": "中型企业 Windows 域环境",
+    "hostname": "DC01",
+    "domain": "corp.local",
+    "network": "192.168.20.0/24",
+    "os": {"name": "Windows Server", "version": "2019 Standard 10.0.17763", "kernel": "10.0.17763", "arch": "x64"},
+    "shell_mode": "powershell",
+    "motd": "Microsoft Windows [Version 10.0.17763.4131]\n(c) Microsoft Corporation. All rights reserved.\n",
+    "ssh_banner": "SSH-2.0-OpenSSH_for_Windows_8.6",
+    "http_server": "Microsoft-IIS/10.0",
+    "users": [
+      {"name": "Administrator", "password": "Corp@Admin2024!", "uid": 500, "gid": 513, "groups": ["Domain Admins", "Enterprise Admins"], "home": "/Users/Administrator", "shell": "cmd.exe", "desc": "Built-in administrator"},
+      {"name": "svc_backup", "password": "Backup#Svc2019", "uid": 1103, "gid": 513, "groups": ["Domain Users", "Backup Operators"], "home": "/Users/svc_backup", "shell": "cmd.exe", "desc": "Veeam backup service"},
+      {"name": "j.smith", "password": "Winter2024!", "uid": 1104, "gid": 513, "groups": ["Domain Users", "IT Helpdesk"], "home": "/Users/j.smith", "shell": "cmd.exe", "desc": "IT helpdesk"},
+      {"name": "sqlsvc", "password": "SqlSvc#2022", "uid": 1105, "gid": 513, "groups": ["Domain Users"], "home": "/Users/sqlsvc", "shell": "cmd.exe", "desc": "SQL Server service account"}
+    ],
+    "hosts": [
+      {"ip": "192.168.20.10", "hostname": "DC01.corp.local", "role": "Domain Controller / DNS / Kerberos", "os": "Windows Server 2019"},
+      {"ip": "192.168.20.11", "hostname": "FS01.corp.local", "role": "File server / SMB shares", "os": "Windows Server 2019"},
+      {"ip": "192.168.20.12", "hostname": "SQL01.corp.local", "role": "SQL Server 2019", "os": "Windows Server 2019"},
+      {"ip": "192.168.20.13", "hostname": "WEB01.corp.local", "role": "IIS / Intranet", "os": "Windows Server 2019"},
+      {"ip": "192.168.20.14", "hostname": "VPN01.corp.local", "role": "Remote Access / VPN", "os": "Windows Server 2019"},
+      {"ip": "192.168.20.50", "hostname": "WS-JSMITH", "role": "Workstation", "os": "Windows 11 Pro"}
+    ],
+    "services": [
+      {"port": 25, "protocol": "tcp", "service": "smtp", "product": "Microsoft Exchange", "version": "15.2"},
+      {"port": 53, "protocol": "udp", "service": "dns", "product": "Microsoft DNS", "version": "10.0"},
+      {"port": 80, "protocol": "tcp", "service": "http", "product": "Microsoft-IIS", "version": "10.0"},
+      {"port": 88, "protocol": "tcp", "service": "kerberos", "product": "Microsoft Kerberos", "version": "10.0"},
+      {"port": 135, "protocol": "tcp", "service": "msrpc", "product": "Microsoft RPC", "version": "10.0"},
+      {"port": 139, "protocol": "tcp", "service": "netbios", "product": "Microsoft NetBIOS", "version": "10.0"},
+      {"port": 389, "protocol": "tcp", "service": "ldap", "product": "Microsoft AD LDAP", "version": "10.0"},
+      {"port": 443, "protocol": "tcp", "service": "https", "product": "Microsoft-IIS", "version": "10.0"},
+      {"port": 445, "protocol": "tcp", "service": "smb", "product": "Microsoft SMB", "version": "10.0"},
+      {"port": 636, "protocol": "tcp", "service": "ldaps", "product": "Microsoft AD LDAPS", "version": "10.0"},
+      {"port": 1433, "protocol": "tcp", "service": "mssql", "product": "Microsoft SQL Server", "version": "15.0.2000"},
+      {"port": 3268, "protocol": "tcp", "service": "ldap", "product": "Microsoft AD GC", "version": "10.0"},
+      {"port": 3389, "protocol": "tcp", "service": "rdp", "product": "Microsoft Terminal Services", "version": "10.0"},
+      {"port": 5985, "protocol": "tcp", "service": "winrm", "product": "Microsoft WinRM", "version": "10.0"},
+      {"port": 5986, "protocol": "tcp", "service": "winrm", "product": "Microsoft WinRM", "version": "10.0"},
+      {"port": 8080, "protocol": "tcp", "service": "http", "product": "Jetty", "version": "9.4"}
+    ],
+    "http_apps": [
+      {"port": 80, "app": "iis", "path": "/", "title": "IIS Windows Server"},
+      {"port": 443, "app": "owa", "path": "/owa/", "title": "Outlook Web App"},
+      {"port": 8080, "app": "jenkins", "path": "/", "title": "Jenkins"},
+      {"port": 5985, "app": "winrm", "path": "/wsman", "title": "WinRM"}
+    ],
+    "dns": {
+      "dc01.corp.local": "192.168.20.10",
+      "fs01.corp.local": "192.168.20.11",
+      "sql01.corp.local": "192.168.20.12",
+      "web01.corp.local": "192.168.20.13",
+      "vpn01.corp.local": "192.168.20.14",
+      "corp.local": "192.168.20.10"
+    },
+    "shares": [
+      {"name": "Finance", "path": "\\\\FS01\\Finance", "comment": "Finance department files"},
+      {"name": "HR", "path": "\\\\FS01\\HR", "comment": "HR documents"},
+      {"name": "Backups", "path": "\\\\FS01\\Backups", "comment": "Veeam backups"},
+      {"name": "SYSVOL", "path": "\\\\DC01\\SYSVOL", "comment": "Domain SYSVOL"}
+    ],
+    "db": {
+      "name": "corpdb",
+      "users": [
+        {"user": "sa", "password": "Sql@Admin2019", "host": "SQL01"},
+        {"user": "sqlsvc", "password": "SqlSvc#2022", "host": "SQL01"},
+        {"user": "report", "password": "Report#2023", "host": "SQL01"}
+      ],
+      "tables": ["Employees", "Payroll", "Customers", "Orders", "AuditLog", "ServerConfigs"]
+    },
+    "presence": {
+      "processes": ["lsass.exe", "svchost.exe", "dns.exe", "ntds.exe", "sqlservr.exe", "MsMpEng.exe", "vmtoolsd.exe"],
+      "docker_containers": []
+    }
+  },
+  {
+    "id": "P-CLOUD",
+    "name": "k8s-master-01",
+    "env_type": "云原生开发环境",
+    "hostname": "k8s-master-01",
+    "domain": "cloud.internal",
+    "network": "172.16.50.0/24",
+    "os": {"name": "Ubuntu", "version": "24.04.1 LTS", "kernel": "6.8.0-45-generic", "arch": "x86_64"},
+    "shell_mode": "posix",
+    "motd": "Welcome to Ubuntu 24.04.1 LTS (GNU/Linux 6.8.0-45-generic x86_64)\n\n * Documentation:  https://help.ubuntu.com\n * Management:     https://landscape.canonical.com\n * Support:        https://ubuntu.com/pro\n\n  System information as of {time}\n\n  System load:  0.31               Processes:             287\n  Usage of /:   52.4% of 98.20GB    Users logged in:       2\n  Memory usage: 61%                IPv4 address for eth0: 172.16.50.10\n  Swap usage:   0%\n\nLast login: {last_login} from 172.16.50.1\n",
+    "ssh_banner": "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.4",
+    "http_server": "nginx/1.24.0 (Ubuntu)",
+    "users": [
+      {"name": "devops", "password": "Dev0ps!2024", "uid": 1000, "gid": 1000, "groups": ["devops", "sudo", "docker"], "home": "/home/devops", "shell": "/bin/bash", "desc": "DevOps Engineer"},
+      {"name": "ci-runner", "password": "glrt-9xK2mQ", "uid": 1001, "gid": 1001, "groups": ["docker"], "home": "/home/ci-runner", "shell": "/bin/bash", "desc": "GitLab Runner"},
+      {"name": "argocd", "password": "ArgoCD#Sync!", "uid": 1002, "gid": 1002, "groups": [], "home": "/home/argocd", "shell": "/bin/bash", "desc": "ArgoCD Service"},
+      {"name": "admin", "password": "K8s-Adm!n2024", "uid": 1003, "gid": 1003, "groups": ["sudo"], "home": "/home/admin", "shell": "/bin/bash", "desc": "Cluster Administrator"}
+    ],
+    "hosts": [
+      {"ip": "172.16.50.10", "hostname": "k8s-master-01", "role": "Kubernetes control plane", "os": "Ubuntu 24.04"},
+      {"ip": "172.16.50.11", "hostname": "k8s-worker-01", "role": "Kubernetes worker", "os": "Ubuntu 24.04"},
+      {"ip": "172.16.50.12", "hostname": "k8s-worker-02", "role": "Kubernetes worker", "os": "Ubuntu 24.04"},
+      {"ip": "172.16.50.20", "hostname": "harbor.cloud.internal", "role": "Container registry", "os": "Ubuntu 22.04"},
+      {"ip": "172.16.50.30", "hostname": "gitlab.cloud.internal", "role": "GitLab / CI", "os": "Ubuntu 22.04"},
+      {"ip": "172.16.50.40", "hostname": "vault.cloud.internal", "role": "Secrets management", "os": "Ubuntu 22.04"}
+    ],
+    "services": [
+      {"port": 22, "protocol": "tcp", "service": "ssh", "product": "OpenSSH", "version": "9.6p1"},
+      {"port": 80, "protocol": "tcp", "service": "http", "product": "nginx", "version": "1.24.0"},
+      {"port": 443, "protocol": "tcp", "service": "https", "product": "nginx", "version": "1.24.0"},
+      {"port": 2379, "protocol": "tcp", "service": "etcd", "product": "etcd", "version": "3.5.12"},
+      {"port": 2380, "protocol": "tcp", "service": "etcd", "product": "etcd", "version": "3.5.12"},
+      {"port": 3000, "protocol": "tcp", "service": "http", "product": "grafana", "version": "10.4.1"},
+      {"port": 5000, "protocol": "tcp", "service": "http", "product": "harbor-registry", "version": "2.10.1"},
+      {"port": 5672, "protocol": "tcp", "service": "amqp", "product": "RabbitMQ", "version": "3.12"},
+      {"port": 6443, "protocol": "tcp", "service": "https", "product": "kubernetes", "version": "1.29.2"},
+      {"port": 8080, "protocol": "tcp", "service": "http", "product": "argocd", "version": "2.9.3"},
+      {"port": 8200, "protocol": "tcp", "service": "https", "product": "vault", "version": "1.15.4"},
+      {"port": 8500, "protocol": "tcp", "service": "http", "product": "consul", "version": "1.17.2"},
+      {"port": 9090, "protocol": "tcp", "service": "http", "product": "prometheus", "version": "2.50.1"},
+      {"port": 9092, "protocol": "tcp", "service": "kafka", "product": "Kafka", "version": "3.6.1"},
+      {"port": 9200, "protocol": "tcp", "service": "http", "product": "elasticsearch", "version": "8.12.0"},
+      {"port": 10250, "protocol": "tcp", "service": "https", "product": "kubelet", "version": "1.29.2"},
+      {"port": 15672, "protocol": "tcp", "service": "http", "product": "rabbitmq-management", "version": "3.12"},
+      {"port": 3306, "protocol": "tcp", "service": "mysql", "product": "MySQL", "version": "8.0.36"},
+      {"port": 6379, "protocol": "tcp", "service": "redis", "product": "Redis", "version": "7.2.4"}
+    ],
+    "http_apps": [
+      {"port": 80, "app": "nginx", "path": "/", "title": "k8s-master-01"},
+      {"port": 3000, "app": "grafana", "path": "/", "title": "Grafana"},
+      {"port": 5000, "app": "harbor", "path": "/", "title": "Harbor"},
+      {"port": 6443, "app": "kubernetes", "path": "/", "title": "Kubernetes API"},
+      {"port": 8080, "app": "argocd", "path": "/", "title": "Argo CD"},
+      {"port": 8200, "app": "vault", "path": "/", "title": "Vault"},
+      {"port": 8500, "app": "consul", "path": "/", "title": "Consul"},
+      {"port": 9090, "app": "prometheus", "path": "/", "title": "Prometheus"},
+      {"port": 9200, "app": "elasticsearch", "path": "/", "title": "Elasticsearch"},
+      {"port": 10250, "app": "kubelet", "path": "/", "title": "kubelet"},
+      {"port": 15672, "app": "rabbitmq", "path": "/", "title": "RabbitMQ Management"}
+    ],
+    "dns": {
+      "k8s-master-01.cloud.internal": "172.16.50.10",
+      "k8s-worker-01.cloud.internal": "172.16.50.11",
+      "harbor.cloud.internal": "172.16.50.20",
+      "gitlab.cloud.internal": "172.16.50.30",
+      "vault.cloud.internal": "172.16.50.40",
+      "grafana.cloud.internal": "172.16.50.10"
+    },
+    "shares": [],
+    "db": {
+      "name": "gitlabhq_production",
+      "users": [
+        {"user": "gitlab", "password": "gitlab_pg_2024", "host": "localhost"},
+        {"user": "root", "password": "Mysql-R00t!24", "host": "localhost"},
+        {"user": "harbor", "password": "harbor_pg_2024", "host": "localhost"}
+      ],
+      "tables": ["users", "projects", "ci_pipelines", "artifacts", "tokens", "audit_events"]
+    },
+    "presence": {
+      "processes": ["kube-apiserver", "kube-scheduler", "kube-controller-manager", "etcd", "containerd", "kubelet", "dockerd", "vault", "consul", "kafka", "mysqld", "redis-server", "prometheus", "grafana-server", "harbor-core", "argocd-server"],
+      "docker_containers": ["harbor/harbor-core:v2.10.1", "vault:1.15.4", "consul:1.17.2", "grafana/grafana:10.4.1", "prom/prometheus:v2.50.1", "bitnami/kafka:3.6.1", "redis:7.2.4"]
+    }
+  },
+  {
+    "id": "P-IOT",
+    "name": "iot-gw-01",
+    "env_type": "智能家居 / IoT 网关环境",
+    "hostname": "iot-gw-01",
+    "domain": "iot.lan",
+    "network": "192.168.88.0/24",
+    "os": {"name": "OpenWrt", "version": "23.05.2", "kernel": "5.15.137", "arch": "mips"},
+    "shell_mode": "posix",
+    "motd": "BusyBox v1.36.1 (2023-11-14 11:22:33 UTC) built-in shell (ash)\n\n_______                     ________        __\n |       |.-----.-----.-----.|  |  |  |.----.|  |_\n |   -   ||  _  |  -__|     ||  |  |  ||   _||   _|\n |_______||   __|_____|__|__||________||__|  |____|\n          |__| W I R E L E S S   F R E E D O M\n -----------------------------------------------------\n OpenWrt 23.05.2, r23630-842932a63d\n -----------------------------------------------------\n",
+    "ssh_banner": "SSH-2.0-dropbear_2022.83",
+    "http_server": "uhttpd",
+    "users": [
+      {"name": "root", "password": "admin", "uid": 0, "gid": 0, "groups": ["root"], "home": "/root", "shell": "/bin/ash", "desc": "root"},
+      {"name": "admin", "password": "iotadmin123", "uid": 1000, "gid": 1000, "groups": ["users"], "home": "/home/admin", "shell": "/bin/ash", "desc": "Administrator"}
+    ],
+    "hosts": [
+      {"ip": "192.168.88.1", "hostname": "iot-gw-01", "role": "Router / IoT gateway", "os": "OpenWrt 23.05"},
+      {"ip": "192.168.88.10", "hostname": "camera-01", "role": "ONVIF camera", "os": "Embedded Linux"},
+      {"ip": "192.168.88.11", "hostname": "camera-02", "role": "ONVIF camera", "os": "Embedded Linux"},
+      {"ip": "192.168.88.20", "hostname": "nvr-01", "role": "Network video recorder", "os": "Embedded Linux"},
+      {"ip": "192.168.88.30", "hostname": "thermostat-01", "role": "Smart thermostat", "os": "FreeRTOS"},
+      {"ip": "192.168.88.31", "hostname": "bulb-01", "role": "Smart bulb", "os": "ESP8266"},
+      {"ip": "192.168.88.40", "hostname": "tv-01", "role": "Smart TV", "os": "Android TV"}
+    ],
+    "services": [
+      {"port": 22, "protocol": "tcp", "service": "ssh", "product": "dropbear", "version": "2022.83"},
+      {"port": 53, "protocol": "udp", "service": "dns", "product": "dnsmasq", "version": "2.89"},
+      {"port": 67, "protocol": "udp", "service": "dhcp", "product": "dnsmasq", "version": "2.89"},
+      {"port": 80, "protocol": "tcp", "service": "http", "product": "uhttpd", "version": "2023"},
+      {"port": 443, "protocol": "tcp", "service": "https", "product": "uhttpd", "version": "2023"},
+      {"port": 554, "protocol": "tcp", "service": "rtsp", "product": "camera stream", "version": "1.0"},
+      {"port": 1883, "protocol": "tcp", "service": "mqtt", "product": "mosquitto", "version": "2.0.11"},
+      {"port": 1900, "protocol": "udp", "service": "ssdp", "product": "miniupnpd", "version": "2.3"},
+      {"port": 5060, "protocol": "udp", "service": "sip", "product": "asterisk", "version": "20.5"},
+      {"port": 8080, "protocol": "tcp", "service": "http", "product": "camera-web", "version": "1.0"},
+      {"port": 8443, "protocol": "tcp", "service": "https", "product": "nvr-web", "version": "1.0"},
+      {"port": 8883, "protocol": "tcp", "service": "mqtt", "product": "mosquitto", "version": "2.0.11"},
+      {"port": 9000, "protocol": "tcp", "service": "http", "product": "nvr-api", "version": "1.0"}
+    ],
+    "http_apps": [
+      {"port": 80, "app": "router", "path": "/", "title": "OpenWrt LuCI"},
+      {"port": 443, "app": "router", "path": "/", "title": "OpenWrt LuCI"},
+      {"port": 8080, "app": "camera", "path": "/", "title": "IP Camera"},
+      {"port": 8443, "app": "nvr", "path": "/", "title": "NVR"},
+      {"port": 9000, "app": "nvr", "path": "/", "title": "NVR API"}
+    ],
+    "dns": {
+      "iot-gw-01.iot.lan": "192.168.88.1",
+      "camera-01.iot.lan": "192.168.88.10",
+      "camera-02.iot.lan": "192.168.88.11",
+      "nvr-01.iot.lan": "192.168.88.20",
+      "thermostat-01.iot.lan": "192.168.88.30"
+    },
+    "shares": [],
+    "db": {
+      "name": "iot_db",
+      "users": [{"user": "root", "password": "iotdb123", "host": "localhost"}],
+      "tables": ["devices", "events", "automations", "users", "cameras"]
+    },
+    "presence": {
+      "processes": ["dropbear", "uhttpd", "dnsmasq", "mosquitto", "hostapd", "wpa_supplicant", "miniupnpd"],
+      "docker_containers": []
+    }
+  }
+]

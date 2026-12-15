@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}笔记{% endblock %}
+{% block content %}
+<div class="pagehead">
+  <div><p class="eyebrow">NOTES</p><h1>笔记</h1></div>
+  <a class="button" href="{{ url_for('note_new') }}">新建</a>
+</div>
+<form class="search" method="get" action="{{ url_for('notes') }}">
+  <input name="q" value="{{ q }}" placeholder="搜索标题或正文">
+  <button class="button ghost" type="submit">搜索</button>
+</form>
+{% if notes %}
+<table>
+  <tr><th>标题</th><th>可见性</th><th>更新时间</th></tr>
+  {% for n in notes %}
+  <tr>
+    <td><a href="{{ url_for('note_view', note_id=n['id']) }}">{{ n['title'] }}</a></td>
+    <td>{% if n['is_public'] %}<span class="tag">公开链接</span>{% else %}<span class="muted">私有</span>{% endif %}</td>
+    <td class="mono">{{ n['updated_at'] }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p class="muted">还没有笔记。{% if q %}没有匹配 “{{ q }}” 的结果。{% endif %}</p>
+{% endif %}
+{% endblock %}

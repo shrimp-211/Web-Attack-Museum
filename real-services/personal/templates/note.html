@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}{{ note['title'] }}{% endblock %}
+{% block content %}
+<article class="note">
+  <p class="eyebrow">NOTE · {{ note['created_at'] }}</p>
+  <h1>{{ note['title'] }}</h1>
+  <p class="muted small">最后更新 {{ note['updated_at'] }}
+    {% if note['is_public'] %} · <a href="{{ url_for('share', token=note['share_token']) }}">公开链接</a>{% endif %}
+  </p>
+  <pre class="note-body">{{ note['body'] }}</pre>
+</article>
+<div class="actions">
+  <a class="button ghost" href="{{ url_for('note_edit', note_id=note['id']) }}">编辑</a>
+  <form method="post" action="{{ url_for('note_delete', note_id=note['id']) }}" class="inline"
+        data-confirm="确定删除这篇笔记？">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <button class="button danger" type="submit">删除</button>
+  </form>
+</div>
+{% endblock %}

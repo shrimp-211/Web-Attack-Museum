@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}注册{% endblock %}
+{% block content %}
+<div class="auth">
+  <h1>创建账号</h1>
+  <p class="muted">注册后可以创建笔记、上传文件并使用 API。</p>
+  <form method="post" action="{{ url_for('register') }}">
+    <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+    <label>用户名<input name="username" pattern="[A-Za-z0-9_]{3,24}" autocomplete="username" required></label>
+    <label>邮箱<input name="email" type="email" autocomplete="email" required></label>
+    <label>密码<input name="password" type="password" minlength="10" autocomplete="new-password" required></label>
+    <p class="muted small">密码至少 10 位。用户名 3–24 位字母、数字或下划线。</p>
+    <button class="button" type="submit">注册</button>
+  </form>
+  <p class="muted small">已有账号？<a href="{{ url_for('login') }}">登录</a></p>
+</div>
+{% endblock %}

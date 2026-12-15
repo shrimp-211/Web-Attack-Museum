@@ -1,0 +1,125 @@
+{
+  "_comment": "Template for dynamic on-demand real backends. Copy to dyn_backends.json and adjust images, volumes and resource limits. Keys starting with '_' are ignored by hp.dynbackends. Containers are attached to the hp-real Docker network and reached by their bridge IP; no host ports are published.",
+  "ssh": {
+    "image": "hp-dyn-ssh:1.0",
+    "container_port": 22,
+    "protocol": "tcp",
+    "memory": "96m",
+    "cpus": "0.3",
+    "pids": 128,
+    "env": {},
+    "command": [],
+    "caps": [
+      "NET_BIND_SERVICE",
+      "SETUID",
+      "SETGID",
+      "CHOWN",
+      "DAC_OVERRIDE"
+    ],
+    "volumes": [
+      "/var/lib/hp-dynamic-auth:/var/log/hp-auth:rw"
+    ],
+    "ttl": 1800,
+    "pinned": false,
+    "readiness_timeout": 12,
+    "log_max": "20m",
+    "log_files": "3"
+  },
+  "http": {
+    "image": "hp-dyn-http:1.0",
+    "container_port": 80,
+    "protocol": "tcp",
+    "memory": "96m",
+    "cpus": "0.3",
+    "pids": 128,
+    "env": {},
+    "command": [],
+    "caps": [
+      "NET_BIND_SERVICE",
+      "SETUID",
+      "SETGID",
+      "CHOWN",
+      "DAC_OVERRIDE"
+    ],
+    "volumes": [
+      "/var/lib/hp-dynamic-auth:/var/log/hp-auth:rw"
+    ],
+    "ttl": 1800,
+    "pinned": false,
+    "readiness_timeout": 12,
+    "log_max": "20m",
+    "log_files": "3"
+  },
+  "ftp": {
+    "image": "hp-dyn-ftp:1.0",
+    "container_port": 21,
+    "protocol": "tcp",
+    "memory": "96m",
+    "cpus": "0.3",
+    "pids": 128,
+    "env": {},
+    "command": [],
+    "caps": [
+      "NET_BIND_SERVICE",
+      "SETUID",
+      "SETGID",
+      "CHOWN",
+      "DAC_OVERRIDE"
+    ],
+    "volumes": [
+      "/var/lib/hp-dynamic-auth:/var/log/hp-auth:rw"
+    ],
+    "ttl": 1800,
+    "pinned": false,
+    "readiness_timeout": 12,
+    "log_max": "20m",
+    "log_files": "3"
+  },
+  "redis": {
+    "image": "redis:7-alpine",
+    "container_port": 6379,
+    "protocol": "tcp",
+    "memory": "64m",
+    "cpus": "0.2",
+    "pids": 64,
+    "env": {},
+    "command": [],
+    "caps": [
+      "SETUID",
+      "SETGID",
+      "CHOWN",
+      "DAC_OVERRIDE"
+    ],
+    "volumes": [],
+    "ttl": 1800,
+    "pinned": false,
+    "readiness_timeout": 12,
+    "log_max": "20m",
+    "log_files": "3"
+  },
+  "mqtt": {
+    "image": "hp-dyn-mqtt:1.0",
+    "container_port": 1883,
+    "protocol": "tcp",
+    "memory": "64m",
+    "cpus": "0.2",
+    "pids": 64,
+    "env": {},
+    "command": [],
+    "caps": [
+      "NET_BIND_SERVICE",
+      "SETUID",
+      "SETGID",
+      "CHOWN",
+      "DAC_OVERRIDE"
+    ],
+    "volumes": [
+      "/var/lib/hp-dynamic-auth:/var/log/hp-auth:rw"
+    ],
+    "ttl": 1800,
+    "pinned": false,
+    "readiness_timeout": 12,
+    "log_max": "20m",
+    "log_files": "3"
+  }
+}

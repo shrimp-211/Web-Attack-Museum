@@ -1,0 +1,35 @@
+# Python caches and local tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Runtime configuration and secrets
+config/settings.json
+config/ai.env
+config/*.key
+*.pem
+*.key
+
+# Evidence, logs, databases, uploads, captures and release archives
+data/
+logs/
+*.pcap
+*.pcapng
+*.sqlite
+*.sqlite3
+*.db
+*.log
+*.tar.gz
+*.zip
+
+# Local env files (decoy fixture below is intentionally tracked)
+.env
+.env.*
+!config/ai.env.example
+!real-services/dynamic/ssh/fake/admin/projects/portal/.env
+
+# OS / editor files
+.DS_Store
+Thumbs.db

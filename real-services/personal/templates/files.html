@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}文件{% endblock %}
+{% block content %}
+<div class="pagehead"><div><p class="eyebrow">FILES</p><h1>文件</h1>
+  <p class="muted">单文件最大 8 MB。支持 txt、md、pdf、png、jpg、zip、csv。</p></div></div>
+<form class="upload" method="post" action="{{ url_for('upload') }}" enctype="multipart/form-data">
+  <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+  <input type="file" name="file" required>
+  <button class="button" type="submit">上传</button>
+</form>
+{% if files %}
+<table>
+  <tr><th>文件名</th><th>大小</th><th>上传时间</th><th></th></tr>
+  {% for f in files %}
+  <tr>
+    <td><a href="{{ url_for('download', file_id=f['id']) }}">{{ f['orig_name'] }}</a></td>
+    <td>{{ (f['size'] / 1024) | round(1) }} KB</td>
+    <td class="mono">{{ f['created_at'] }}</td>
+    <td>
+      <form method="post" action="{{ url_for('file_delete', file_id=f['id']) }}" class="inline"
+            data-confirm="删除这个文件？">
+        <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+        <button class="link danger" type="submit">删除</button>
+      </form>
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}<p class="muted">还没有文件。</p>{% endif %}
+{% endblock %}

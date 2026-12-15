@@ -1,0 +1,13 @@
+.:53 {
+    bind 0.0.0.0
+    hosts {
+        127.0.0.1 localhost
+        10.10.10.10 corp.local
+        10.10.10.11 git.corp.local
+        10.10.10.12 mail.corp.local
+        fallthrough
+    }
+    forward . 127.0.0.1:5353
+    log
+    errors
+}

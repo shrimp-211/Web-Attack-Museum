@@ -1,0 +1,13 @@
+[Unit]
+Description=Honeypot PCAP capture
+After=network-online.target hp-core.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/tcpdump -i eth0 -s 0 -C 128 -G 3600 -w /var/lib/hp-pcap/cap-%%Y%%m%%d-%%H%%M%%S.pcap tcp or udp
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}{{ code }}{% endblock %}
+{% block content %}
+<div class="auth">
+  <p class="eyebrow">ERROR {{ code }}</p>
+  <h1>{{ message }}</h1>
+  <p class="muted">请检查地址，或返回<a href="{{ url_for('index') }}">首页</a>。</p>
+</div>
+{% endblock %}

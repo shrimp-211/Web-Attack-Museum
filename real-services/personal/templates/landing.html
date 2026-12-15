@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}首页{% endblock %}
+{% block content %}
+<section class="hero">
+  <p class="eyebrow">PERSONAL WORKSPACE</p>
+  <h1>把想法、文件和日常整理在一处。</h1>
+  <p class="lede">Lumen 是一个轻量的个人知识库：Markdown 笔记、私有文件、可选的公开分享链接，
+     以及供脚本使用的 API Token。数据保存在你自己的机器上。</p>
+  <div class="actions">
+    <a class="button" href="{{ url_for('login') }}">登录</a>
+    <a class="button ghost" href="{{ url_for('register') }}">创建账号</a>
+  </div>
+</section>
+<section class="cards">
+  <div class="card"><h3>笔记</h3><p>按主题整理，支持全文搜索与公开分享。</p></div>
+  <div class="card"><h3>文件</h3><p>8 MB 以内的小文件，随机存储名，按账号隔离。</p></div>
+  <div class="card"><h3>API</h3><p>使用 Bearer Token 读取和创建笔记，方便自动化。</p></div>
+</section>
+{% endblock %}
