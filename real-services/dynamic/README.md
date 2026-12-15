@@ -1,8 +1,12 @@
 # Dynamic real backends
 
 On-demand Docker services started by `hp/dynbackends.py` when a port is first
-requested.  Hot services are pinned/prestarted.  Definitions live in
-`config/dyn_backends.json`.
+requested.  Hot services are pinned/prestarted. Site definitions live in
+`config/dyn_backends.json`. The opt-in Caddy, Apache HTTP Server, NATS and
+Valkey profiles are defined in `hp/backend_profiles.py` and controlled by
+`dynamic_backends.profiles` in `config/settings.json`. See the
+[setup and validation steps](../../README.md#新增的四个可选后端).
+The following table lists a subset of the original services.
 
 | Service | Image | Internal port | Notes |
 |---|---|---|---|

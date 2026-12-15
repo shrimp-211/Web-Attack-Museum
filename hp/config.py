@@ -1,10 +1,15 @@
 """Configuration and path management."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import secrets
+import tempfile
+import threading
 from pathlib import Path
+
+from . import backend_profiles
 
 DEFAULTS = {
     "admin_ssh_port": 22,
@@ -43,6 +48,7 @@ DEFAULTS = {
         "start_timeout": 20,
         "auth_log": "/var/lib/hp-dynamic-auth/auth.jsonl",
         "auto_pull": False,
+        **backend_profiles.defaults(),
     },
     # 0 means never purge or prune collected evidence.
     "capture": {"pcap": True, "full": True},
@@ -99,7 +105,8 @@ class Settings:
     def __init__(self, paths: Paths):
         self.paths = paths
         self.file = paths.config / "settings.json"
-        self.raw = dict(DEFAULTS)
+        self.lock = threading.RLock()
+        self.raw = copy.deepcopy(DEFAULTS)
         self.load()
 
     def load(self):
@@ -107,8 +114,8 @@ class Settings:
             try:
                 user = json.loads(self.file.read_text(encoding="utf-8"))
                 self._merge(self.raw, user)
-            except Exception:
-                pass
+            except (OSError, ValueError, AttributeError) as exc:
+                raise ValueError(f"Cannot load {self.file}") from exc
         dirty = False
         if not self.raw["web"].get("token"):
             self.raw["web"]["token"] = secrets.token_urlsafe(24)
@@ -131,14 +138,15 @@ class Settings:
                 base[k] = v
 
     def save(self):
-        self.file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.raw, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.file)
-        try:
-            os.chmod(self.file, 0o600)
-        except OSError:
-            pass
+        with self.lock:
+            self.file.parent.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(dir=self.file.parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as out:
+                    json.dump(self.raw, out, ensure_ascii=False, indent=2)
+                os.replace(name, self.file)
+            finally:
+                Path(name).unlink(missing_ok=True)
 
     def __getitem__(self, key):
         return self.raw[key]

@@ -195,8 +195,11 @@ class MetricsServer(threading.Thread):
                 add("hp_dyn_backend_stops_total", st.get("stops_total", 0))
                 add("hp_dyn_backend_errors_total", st.get("errors_total", 0))
                 for row in st.get("services", []):
-                    add("hp_dyn_backend_up", 1 if row.get("running") else 0,
-                        f'{{service="{row.get("service", "")}"}}')
+                    labels = f'{{service="{row.get("service", "")}"}}'
+                    add("hp_dyn_backend_up", int(bool(row.get("running"))), labels)
+                    add("hp_dyn_backend_enabled", int(bool(row.get("enabled"))), labels)
+                    add("hp_dyn_backend_connections", row.get("connections", 0), labels)
+                    add("hp_dyn_backend_retry_seconds", row.get("retry_in", 0), labels)
             except Exception:
                 pass
         for svc, port in (("tacacs", 49), ("mssql", 1433), ("oracle", 1521)):

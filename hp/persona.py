@@ -213,7 +213,8 @@ class Persona:
         for a in self.http_apps:
             if int(a["port"]) == int(port):
                 return a["app"]
-        return "generic"
+        from .sim.apps import PORT_APP
+        return PORT_APP.get(int(port), "generic")
 
     def login_creds(self) -> list[tuple[str, str]]:
         return [(u["name"], u["password"]) for u in self.users]

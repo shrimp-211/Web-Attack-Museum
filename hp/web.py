@@ -96,6 +96,27 @@ canvas{width:100%;height:120px;display:block}
 pre{background:#0d1117;border:1px solid var(--border);border-radius:6px;padding:10px;white-space:pre-wrap;word-break:break-all;font-size:12px}
 a{color:var(--blue);text-decoration:none}
 .btn{background:#21262d;border:1px solid var(--border);color:var(--text);padding:7px 12px;border-radius:6px;cursor:pointer;font-size:13px}
+#dyn-profiles input:not([type=checkbox]){background:var(--bg);border:1px solid var(--border);color:var(--text);padding:6px 9px;border-radius:5px}
+#dyn-profiles label{white-space:nowrap}
+#dyn-tuning{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(265px,100%),1fr));gap:10px 22px}
+#dyn-tuning label{display:flex;align-items:center;justify-content:space-between}
+#dyn-form input[type=checkbox]{accent-color:var(--green)}
+#dyn-status{align-self:center}
+#dyn-profiles .mono{white-space:nowrap}
+@media(max-width:760px){
+  #dyn-profiles{max-height:none}
+  #dyn-profiles table,#dyn-profiles tbody{display:block}
+  #dyn-profiles thead{display:none}
+  #dyn-profiles tr{display:grid;grid-template-columns:minmax(0,1fr) 105px;gap:8px 14px;padding:12px 0;border-bottom:1px solid var(--border)}
+  #dyn-profiles td{padding:0;border:0}
+  #dyn-profiles .mono{grid-row:1;grid-column:1/-1;justify-self:end;color:var(--muted);pointer-events:none}
+  #dyn-profiles td:first-child{grid-row:1;grid-column:1/-1;justify-self:start}
+  #dyn-profiles td:nth-child(3)::before,#dyn-profiles td:nth-child(4)::before{display:block;color:var(--muted);font-size:12px;margin-bottom:4px}
+  #dyn-profiles td:nth-child(3)::before{content:"入口端口"}
+  #dyn-profiles td:nth-child(4)::before{content:"空闲回收（秒）"}
+  #dyn-profiles input:not([type=checkbox]){width:100%;box-sizing:border-box}
+}
+#dyn-save:disabled{opacity:.55;cursor:wait}
 .btn.primary{background:#238636;border-color:#2ea043;color:#fff}
 .section-note{color:var(--muted);font-size:12px;margin:-6px 0 12px}
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
@@ -259,9 +280,10 @@ a{color:var(--blue);text-decoration:none}
       <p class="section-note">运行状态与内部端点来自后端管理器，不代表实际可达性。漏洞实验室与 Lumen 单独标记，不提供访问链接。</p>
       <div id="backend-summary" class="summary"></div>
       <div class="filters">
-        <input type="search" id="backend-search" aria-label="搜索服务或镜像" placeholder="搜索服务或镜像">
+        <input type="search" id="backend-search" aria-label="搜索服务、镜像或端口" placeholder="搜索服务、镜像或端口">
         <select id="backend-filter" aria-label="筛选动态后端">
           <option value="all">全部后端</option><option value="running">运行中</option>
+          <option value="disabled">已禁用</option><option value="cooldown">冷却中</option>
           <option value="stopped">未运行</option><option value="pinned">常驻</option>
           <option value="lab">漏洞实验室</option><option value="lumen">Lumen</option>
         </select>
@@ -306,6 +328,19 @@ a{color:var(--blue);text-decoration:none}
   </section>
 
   <section id="tab-settings" style="display:none">
+    <div class="panel">
+      <h2>动态后端策略 <span class="sub">保存后重启 hp-core 生效</span></h2>
+      <p class="section-note">仅在隔离环境中启用。请提前准备镜像。每项可填写多个 TCP 端口，用逗号分隔。专用模拟器与管理端口受到保护。</p>
+      <form id="dyn-form" onsubmit="saveBackendPolicy(event)">
+        <div class="list" id="dyn-profiles"></div>
+        <div class="filters" id="dyn-tuning" style="margin-top:16px"></div>
+        <div class="filters">
+          <button id="dyn-save" class="btn primary" disabled>保存后端配置</button>
+          <button type="button" class="btn" onclick="loadBackendPolicy()">重新读取</button>
+          <span id="dyn-status" role="status" class="small muted"></span>
+        </div>
+      </form>
+    </div>
     <div class="panel">
       <h2>LLM / OpenAI 兼容配置</h2>
       <p class="section-note">保存到 <code>/opt/honeypot/config/ai.env</code>（0600），运行时立即生效；API Key 不会回显。兼容 OpenAI、DeepSeek、Qwen、vLLM、Azure OpenAI。</p>
@@ -410,7 +445,7 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>setTab(b.datase
 async function loadOverview(){
   const d = await api('/api/overview');
   $('#hostinfo').textContent = d.host + ' · ' + d.persona_count + ' personas';
-  $('#sesspill').textContent = '活跃会话 ' + d.sessions_active;
+  $('#sesspill').textContent = '活跃会话 ' + (d.sessions_active??0);
   $('#timepill').textContent = new Date().toLocaleTimeString();
   const c = [
     ['会话总数','sessions_total',''], ['进行中','sessions_active','green'],
@@ -779,17 +814,20 @@ let backendRows=[];
 function filterBackends(){
   const query=$('#backend-search').value.trim().toLowerCase(), filter=$('#backend-filter').value;
   const rows=backendRows.filter(s=>{
-    if(!`${s.service} ${s.image}`.toLowerCase().includes(query)) return false;
+    if(!`${s.service} ${s.image} ${(s.ports||[]).join(" ")}`.toLowerCase().includes(query)) return false;
     if(filter==='running') return s.running;
-    if(filter==='stopped') return !s.running;
+    if(filter==='disabled') return s.enabled===false;
+    if(filter==='cooldown') return s.retry_in>0;
+    if(filter==='stopped') return s.enabled!==false&&!s.running;
     if(filter==='pinned') return s.pinned;
     return filter==='all'||s.kind===filter;
   });
   $('#backend-count').textContent=`显示 ${rows.length} / ${backendRows.length}`;
   $('#backends').innerHTML=rows.length ? `<table aria-label="动态后端"><thead><tr>
-    <th>服务</th><th>状态</th><th>常驻</th><th>镜像</th><th>内部端点</th><th>容器端口</th><th>最近使用（本地）</th></tr></thead><tbody>`+
+    <th>服务</th><th>状态</th><th>常驻</th><th>入口端口</th><th>连接数</th><th>回收（秒）</th><th>镜像</th><th>内部端点</th><th>容器端口</th><th>最近使用（本地）</th></tr></thead><tbody>`+
     rows.map(s=>`<tr><td><span class="mono">${esc(s.service)}</span> ${backendTag(s.kind)}</td>
-      <td class="state ${s.running?'up':''}">${s.running?'运行中':'未运行'}</td><td>${s.pinned?'是':'否'}</td>
+      <td class="state ${s.running?'up':''}">${s.enabled===false?'已禁用':s.retry_in?'冷却 '+esc(s.retry_in)+'s':s.running?'运行中':'未运行'}</td><td>${s.pinned?'是':'否'}</td>
+      <td>${esc((s.ports||[]).join(', ')||'按协议')}</td><td>${esc(s.connections??0)}</td><td>${esc(s.ttl??'—')}</td>
       <td class="mono">${esc(s.image||'—')}</td><td class="mono">${esc(s.endpoint||'—')}</td>
       <td class="mono">${esc(s.container_port??'—')}</td><td><time>${s.last_used?esc(fmt(s.last_used)):'—'}</time></td></tr>`
     ).join('')+'</tbody></table>' : `<div class="empty">${backendRows.length?'无匹配后端':'未配置动态后端'}</div>`;
@@ -926,7 +964,56 @@ async function verifyRep(name){
   alert(d.report && d.report.valid ? '签名有效 (Ed25519)' : '验证失败: '+JSON.stringify(d.report));
 }
 
+let backendConfig;
+function backendStatus(d){
+  return (d.enabled?'':'管理器已关闭 · ')+(d.pending?'已保存，等待重启 hp-core':'已与运行配置同步');
+}
+async function loadBackendPolicy(){
+  const status=$('#dyn-status'), save=$('#dyn-save');
+  save.disabled=true;
+  status.textContent='正在读取后端策略…';
+  try {
+    const d=await api('/api/backends/policy');
+    $('#dyn-profiles').innerHTML='<table><thead><tr><th>启用</th><th>镜像</th><th>入口端口</th><th>空闲回收（秒）</th></tr></thead><tbody>'+
+      Object.entries(d.config.profiles).map(([name,item])=>`<tr>
+        <td><label><input type="checkbox" id="dyn-on-${name}" ${item.enabled?'checked':''}> ${esc(name)}</label></td>
+        <td class="mono">${esc(d.images[name])}</td>
+        <td><input required aria-label="${name} 端口" id="dyn-ports-${name}" value="${esc(item.ports.join(', '))}"></td>
+        <td><input required aria-label="${name} 空闲回收" type="number" id="dyn-ttl-${name}" min="60" max="604800" value="${item.ttl}" style="width:100px"></td></tr>`
+      ).join('')+'</tbody></table>';
+    $('#dyn-tuning').innerHTML=Object.entries(d.fields).map(([key,[,lo,hi,label]])=>
+      `<label class="small">${esc(label)} <input required type="number" min="${lo}" max="${hi}" id="dyn-${key}" value="${d.config[key]}" style="width:96px"></label>`).join('');
+    backendConfig=d;
+    status.textContent=backendStatus(d);
+    save.disabled=false;
+  } catch(e) { status.textContent='读取失败 · '+e.message; }
+}
+async function saveBackendPolicy(event){
+  event.preventDefault();
+  const status=$('#dyn-status'), save=$('#dyn-save'), d=backendConfig;
+  if(!d||save.disabled) return;
+  save.disabled=true;
+  try {
+    const config={profiles:{}};
+    for(const key of Object.keys(d.fields)) config[key]=Number($('#dyn-'+key).value);
+    for(const name of Object.keys(d.config.profiles)){
+      const ports=$('#dyn-ports-'+name).value.split(/[,，]/).map(p=>p.trim());
+      if(ports.some(p=>!/^\d{1,5}$/.test(p))) throw new Error(name+' 端口格式错误');
+      config.profiles[name]={enabled:$('#dyn-on-'+name).checked, ports:ports.map(Number),
+                             ttl:Number($('#dyn-ttl-'+name).value)};
+    }
+    const response=await fetch('/api/backends/policy',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({config,revision:d.revision})});
+    const data=await response.json();
+    if(!response.ok) throw new Error(data.error||'HTTP '+response.status);
+    backendConfig=data;
+    status.textContent=backendStatus(data);
+  } catch(e) { status.textContent='保存失败 · '+e.message; }
+  finally { save.disabled=false; }
+}
+
 async function loadSettings(){
+  loadBackendPolicy();
   try {
     const d=await api('/api/llm/config');
     $('#llm-base').value=d.base_url||'';
@@ -1082,7 +1169,8 @@ def _backend_snapshot(manager) -> dict:
     services = []
     for row in rows:
         item = {key: row.get(key) for key in (
-            "service", "image", "running", "pinned", "endpoint", "last_used", "container_port")}
+            "service", "image", "running", "pinned", "endpoint", "last_used", "container_port",
+            "enabled", "connections", "ports", "ttl", "retry_in")}
         item["kind"] = _backend_kind(item["service"], item["image"] or "")
         services.append(item)
     return {
@@ -1542,6 +1630,8 @@ def make_handler(core, token):
                 self._json(200, {"targets": targets, "alerts": alerts, "error": err,
                                  "grafana_url": f"http://{host}:65533/d/hp-overview/honeypot-and-host-overview",
                                  "prometheus_url": "http://127.0.0.1:9090"})
+            elif path == "/api/backends/policy":
+                self._backend_policy()
             elif path == "/api/backends":
                 mgr = getattr(core, "dynbackends", None)
                 if mgr is None:
@@ -1615,8 +1705,49 @@ def make_handler(core, token):
             else:
                 self._json(404, {"ok": False, "error": "not found"})
 
+        def _backend_policy(self, body=None, *, write=False):
+            from .backend_profiles import PROFILES, TUNING
+            mgr = getattr(core, "dynbackends", None)
+            if mgr is None:
+                self._json(503, {"error": "后端管理器不可用，请检查启动日志"})
+                return
+            settings = core.settings
+            with settings.lock:
+                previous = settings["dynamic_backends"]
+                config = mgr.validate_policy(previous)
+                if write:
+                    if (self.headers.get_content_type() != "application/json"
+                            or not isinstance(body, dict) or not isinstance(body.get("config"), dict)
+                            or body["config"].keys() != config.keys()):
+                        self._json(400, {"error": "配置字段不完整或包含不支持的字段"})
+                        return
+                    if body.get("revision") != sha256_hex(canonical(config)):
+                        self._json(409, {"error": "配置已变化，请重新读取后再保存"})
+                        return
+                    try:
+                        config = mgr.validate_policy(body["config"])
+                    except ValueError as exc:
+                        self._json(400, {"error": str(exc)})
+                        return
+                    settings.raw["dynamic_backends"] = {**previous, **config}
+                    try:
+                        settings.save()
+                    except OSError:
+                        settings.raw["dynamic_backends"] = previous
+                        self._json(500, {"error": "无法写入配置，请检查目录权限和磁盘空间"})
+                        return
+                    core.bus.audit(f"web:{self.client_address[0]}", "backend_policy_update",
+                                   "restart_required=" + str(config != mgr.policy))
+            self._json(200, {
+                "config": config, "revision": sha256_hex(canonical(config)),
+                "enabled": mgr.enabled, "pending": config != mgr.policy, "fields": TUNING,
+                "images": {key: definition["image"] for key, (_, definition) in PROFILES.items()},
+            })
+
         def _api_post(self, path: str, body: dict, q: dict):
-            if path == "/api/software/deploy":
+            if path == "/api/backends/policy":
+                self._backend_policy(body, write=True)
+            elif path == "/api/software/deploy":
                 name = str(body.get("name", "")).strip()
                 if not name:
                     self._json(400, {"ok": False, "error": "name required"})
