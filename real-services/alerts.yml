@@ -16,6 +16,14 @@ groups:
           severity: critical
         annotations:
           summary: "Honeypot core metrics unavailable"
+      - alert: HoneypotMetricsDatabaseUnavailable
+        expr: hp_metrics_db_up == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Honeypot database metrics unavailable"
+          description: "Check SQLite read errors, timeouts and storage on {{ $labels.instance }}"
       - alert: HoneypotEventQueueBacklog
         expr: hp_events_queue > 1000
         for: 1m

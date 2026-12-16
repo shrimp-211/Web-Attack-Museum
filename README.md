@@ -66,7 +66,11 @@ hp/
   bus.py            统一事件、JSONL 哈希链、SQLite 索引
   analyzer.py       规则引擎（扫描/爆破/诱饵/上传/高危命令/ATT&CK）
   report.py         证据包（ZIP + manifest 哈希 + HTML 报告）
-  web.py            本地控制台
+  reader.py         SQLite 只读查询、总览与 Prometheus 聚合
+  web.py            本地控制台 HTTP 服务和认证
+  console/          控制台 HTML、CSS 和 JavaScript，无需前端构建
+  console_events.py 事件筛选与游标分页
+  console_reports.py 证据包列表、打开和签名校验
 scripts/            hp-net.sh（nft+TPROXY）、migrate-admin-ssh.sh、
                     install-real-services.sh、install-core-container.sh、
                     install-backends.sh、test-backends.sh
@@ -441,6 +445,16 @@ Prometheus 新增 `hp_dyn_backend_enabled`、`hp_dyn_backend_connections` 和 `h
 - 使用共用 HTTP 处理器的请求会生成关联的 `HTTP_RESULT`，包含状态码、正文长度、截断标记、处理时间和连接复用状态。原始请求 ID 存在 `parent_event_id`。
 - 事件列表增加服务、协议、端口、来源类型和阶段筛选。会话详情按入库顺序每页 250 条，`/api/session` 通过 `next` 和 `after` 翻页。该接口与 `/api/events` 的 `data` 最多预览 4096 个字符，`truncated` 为 1 时应从授权取证流程获取完整内容。原始记录仍可能含敏感信息。
 
+### 事件检索与翻页
+
+在控制台「事件」页选择全部时间、最近 1 小时、24 小时、7 天或 30 天，按回车或点击「查询 / 刷新」。每页显示 100 条，较窄屏幕会按记录分组显示。翻页期间保持首次查询的时间窗口和入库上限。再次查询会纳入新写入的事件，包括补录的历史事件。防护摘要仍实时读取。
+
+鉴权接口示例为 `GET /api/events?type=GUARD&origin=SYSTEM&hours=24&limit=100`。
+
+- 支持 `ip`、`port`、`service`、`type`、`origin`、`protocol`、`phase` 精确匹配。`hours` 可取 1 至 720 的整数，省略时查询全部时间。`limit` 默认 200，最多返回 2000 条。
+- `events` 按事件时间和 SQLite 行号倒序排列。请求下一页时保留原筛选条件，同时传回 `snapshot`，将响应中的 `next` 作为 `before`。两者均按字符串进行 URL 编码。`next` 为 null 表示已到底。
+- `snapshot` 只记录时间和行号上限，不长期锁定数据库。记录清理、数据库替换或重建后应重新查询。参数错误返回 400，结果超出内存预算返回 413，查询暂不可用返回 503。
+
 ## 七、访问控制台
 
 服务端仅监听 `127.0.0.1:65531`。本机建立隧道：
@@ -461,6 +475,25 @@ Campaign、攻击图谱/行为差异/进程树、上传样本分析、Persona/�
 “真实服务与运维”页为**只读**视图：动态后端定义/状态/常驻与最近使用、运行中容器、最近 20 条操作时间与名称。`/api/backends` 只输出白名单字段，不返回环境变量、命令或凭据；`/api/real` 在 Docker 不可用时返回 503，不伪装成空列表。页面支持筛选、手动刷新、15 秒自动刷新、超时/错误保留旧快照。
 
 > 2026-12-15 本地增量见第十三节；远端没有执行部署或重启，SSH 只读检查结果不稳定，部署状态仍以现场核实为准。
+
+### 控制台和监控升级说明
+
+- 升级时一并更新整个 `hp/` 目录。启动时读取 `hp/console/` 并计算脚本 SHA-256，页面只允许执行对应的脚本，登录页禁止脚本。反向代理请保留 CSP 响应头和页面内容，不要注入脚本或改写 HTML。凭据页一次只显示一条已授权查看的明文，30 秒后、切换控制台页面或隐藏标签页时重新遮蔽。此措施只影响页面显示，仍需严格控制原始事件与证据包的访问权限。
+- 首次启动会创建组合索引，替换旧的来源和类型单列索引。大库请预留索引、临时文件和 WAL 所需磁盘空间及维护时间。索引会增加写入成本，不改写原有事件或 JSONL 哈希链。
+- 总览页每 15 秒刷新，`/api/overview` 的 `series`、汇总与排行来自同一只读事务，`as_of` 为查询时的 Unix 秒数。控制台进程内缓存 5 秒，`/api/series` 仍支持单独查询。更新失败时页面保留旧数据并显示提示。
+- Prometheus 单独读取必要的统计信息。`hp_metrics_db_up` 为 0 时，本轮不输出依赖数据库的计数，进程和队列指标仍可用。更新并重新加载 `real-services/alerts.yml` 后，持续 2 分钟读库失败会触发 `HoneypotMetricsDatabaseUnavailable`。
+- 证据列表、下载和验签统一检查文件名及文件类型。只允许普通文件，拒绝符号链接。下载与验签分别对打开后的文件核对文件身份，下载不代表已通过签名校验。
+
+在项目根目录进行离线验证，使用临时数据库和合成记录。
+
+```bash
+python3 tests/test_console_local.py -v
+python3 tests/test_ops_local.py       # 需要 Node.js
+python3 tests/console_browser.py      # 可选，需要 Playwright 和 Chromium
+python3 tests/bench_console.py
+```
+
+基准脚本使用 10 万条事件和 4 万条会话，跳过首次预热后取 7 次中位数。可传入另一份检出目录进行对比，例如 `python3 tests/bench_console.py ../baseline`。测量范围包括监控文本渲染（模拟后端探测）、未缓存总览及趋势查询、按类型读取 101 条预览的 SQL。批量写入仅测 SQLite，不包含事件哈希和日志写入，结果不能直接推算生产吞吐量。
 
 ## 八、部署与迁移
 

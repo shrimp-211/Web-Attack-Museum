@@ -1,0 +1,343 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Honeypot Console</title>
+<style>__STYLE__</style></head><body>
+<header>
+  <h1>蜜罐管理控制台</h1><span class="host" id="hostinfo"></span>
+  <span class="spacer"></span>
+  <span class="pill on" id="sesspill">活跃会话 —</span>
+  <span class="pill" id="timepill" title="总览数据更新时间">—</span>
+  <button class="btn" type="button" id="logout">退出</button>
+</header>
+<nav aria-label="控制台页面">
+  <button data-tab="overview" class="active">总览</button>
+  <button data-tab="sessions">会话</button>
+  <button data-tab="minecraft">Minecraft</button>
+  <button data-tab="events">事件</button>
+  <button data-tab="creds">凭据</button>
+  <button data-tab="decoys">诱饵</button>
+  <button data-tab="analysis">分析</button>
+  <button data-tab="graph">图谱</button>
+  <button data-tab="samples">样本</button>
+  <button data-tab="personas">Persona</button>
+  <button data-tab="simulators">模拟器</button>
+  <button data-tab="ports">端口目录</button>
+  <button data-tab="real">真实服务与运维</button>
+  <button data-tab="monitor">监控</button>
+  <button data-tab="ai">AI 分析</button>
+  <button data-tab="integrity">完整性</button>
+  <button data-tab="settings">设置</button>
+  <button data-tab="evidence">取证</button>
+</nav>
+<main>
+  <section id="tab-overview">
+    <h2 class="page-heading">运行总览</h2>
+    <p id="overview-error" role="alert" hidden></p>
+    <div class="cards" id="cards"></div>
+    <div class="grid">
+      <div class="panel"><h2>过去 24 小时的事件 <span class="sub">仅列出有记录的小时</span></h2><div id="chart">正在读取…</div></div>
+      <div class="panel"><h2>服务端口 TOP</h2><div id="topports" class="list"></div></div>
+    </div>
+    <div class="grid">
+      <div class="panel"><h2>来源 IP TOP</h2><div id="topsources" class="list"></div></div>
+      <div class="panel"><h2>事件类型</h2><div id="bytype" class="list"></div></div>
+    </div>
+    <div class="panel"><h2>最新事件</h2><div class="list" style="max-height:520px"><table id="recent"></table></div></div>
+  </section>
+
+  <section id="tab-minecraft" style="display:none">
+    <h2 class="page-heading">Minecraft 活动</h2>
+    <div class="cards" id="mc-cards"></div>
+    <form id="mc-form" class="filters">
+      <select name="hours" aria-label="时间范围">
+        <option value="1">最近 1 小时</option><option value="24" selected>最近 24 小时</option>
+        <option value="168">最近 7 天</option><option value="720">最近 30 天</option>
+      </select>
+      <select name="focus" aria-label="快捷筛选"><option value="">全部活动</option></select>
+      <select name="channel" aria-label="通道"><option value="">全部通道</option></select>
+      <select name="app" aria-label="应用"><option value="">全部应用</option></select>
+      <select name="action" aria-label="动作"><option value="">全部动作</option></select>
+      <select name="result" aria-label="结果"><option value="">全部结果</option></select>
+      <select name="category" aria-label="命令分类"><option value="">全部命令分类</option></select>
+      <input name="ip" aria-label="来源 IP" placeholder="来源 IP" maxlength="45">
+      <input name="port" aria-label="目标端口" placeholder="目标端口" type="number" min="1" max="65535">
+      <input name="version" aria-label="协议号" placeholder="协议号" type="number" min="0" max="4294967295">
+      <input name="session" aria-label="会话 ID" placeholder="会话 ID" maxlength="24">
+      <details id="mc-more">
+        <summary>更多筛选<span id="mc-extra-count"></span></summary>
+        <div id="mc-extra">
+          <select name="engine" aria-label="模拟服务端"><option value="">模拟服务端</option></select>
+          <select name="intent_name" aria-label="握手意图"><option value="">握手意图</option></select>
+          <select name="forge" aria-label="模组标记"><option value="">模组标记</option></select>
+          <select name="packet_family" aria-label="基岩版包类别"><option value="">基岩版包类别</option></select>
+          <select name="dimension" aria-label="地图维度"><option value="">地图维度</option></select>
+          <select name="file_kind" aria-label="文件类别"><option value="">文件类别</option></select>
+          <select name="power" aria-label="电源动作"><option value="">电源动作</option></select>
+          <select name="method" aria-label="HTTP 方法"><option value="">HTTP 方法</option></select>
+          <input type="number" name="status" placeholder="HTTP 响应码" aria-label="HTTP 响应码" min="100" max="599">
+          <select name="phase" aria-label="处理阶段"><option value="">处理阶段</option></select>
+          <select name="reason" aria-label="结果原因"><option value="">结果原因</option></select>
+          <select name="end_cause" aria-label="结束原因"><option value="">结束原因</option></select>
+        </div>
+      </details>
+      <button class="btn primary" type="submit">查询 / 刷新</button>
+      <button type="button" id="mc-reset">重置</button>
+    </form>
+    <div class="panel">
+      <h2>活动时间线 <span class="sub">按时间倒序 · 点击会话查看该时段内的完整活动摘要</span></h2>
+      <p class="muted small">一次连接可能产生多条记录。异常包括格式错误、交互未完成和处理错误，记录数不代表攻击次数。</p>
+      <div id="mc-feed"></div>
+    </div>
+    <div class="filters" id="mc-pager">
+      <button id="mc-prev" disabled>上一页</button><span id="mc-status" class="small muted" role="status"></span>
+      <button id="mc-next" disabled>下一页</button>
+    </div>
+  </section>
+
+  <section id="tab-sessions" style="display:none">
+    <div class="panel">
+      <h2>会话列表 <span class="sub">点击行查看时间线</span></h2>
+      <div class="filters"><input id="sess-ip" placeholder="来源 IP 过滤"><button id="load-sessions">刷新</button></div>
+      <div id="sessions"></div>
+    </div>
+  </section>
+
+  <section id="tab-events" style="display:none">
+    <div class="panel">
+      <h2>统一事件</h2>
+      <form class="filters" id="ev-form">
+        <select id="ev-hours" aria-label="时间范围">
+          <option value="">全部时间</option><option value="1">最近 1 小时</option>
+          <option value="24">最近 24 小时</option><option value="168">最近 7 天</option>
+          <option value="720">最近 30 天</option>
+        </select>
+        <input id="ev-ip" aria-label="来源 IP" placeholder="来源 IP" maxlength="45">
+        <input id="ev-service" maxlength="256" aria-label="服务" placeholder="服务名">
+        <input id="ev-port" aria-label="目标端口" placeholder="端口" type="number" min="1" max="65535">
+        <input id="ev-phase" maxlength="256" aria-label="阶段" placeholder="阶段">
+        <select id="ev-protocol" aria-label="协议"><option value="">全部协议</option><option>tcp</option><option>udp</option><option>system</option></select>
+        <select id="ev-origin" aria-label="来源"><option value="">全部来源</option><option>SIMULATED</option><option>REAL</option><option>INFERRED</option><option>SYSTEM</option></select>
+        <select id="ev-type" aria-label="事件类型"><option value="">全部类型</option>
+          <option value="GUARD">防护摘要</option>
+          <option>MC_ACTIVITY</option><option>HTTP_RESULT</option><option>ACCESS</option><option>IMPACT</option>
+          <option>EXFILTRATION</option><option>DOWNLOAD</option><option>NETWORK</option><option>RECON</option>
+          <option>CONNECT</option><option>PROBE</option><option>AUTH</option><option>FILE</option>
+          <option>EXEC</option><option>DECEPTION</option><option>UPLOAD</option><option>EXIT</option><option>ERROR</option>
+        </select>
+        <button type="submit" class="btn primary">查询 / 刷新</button>
+        <button type="button" id="ev-reset">重置</button>
+      </form>
+      <div id="guard-live" aria-live="polite" hidden></div>
+      <div class="filters" id="ev-pager">
+        <button type="button" id="ev-prev" disabled>上一页</button>
+        <span id="ev-status" role="status" class="small muted"></span>
+        <button type="button" id="ev-next" disabled>下一页</button>
+      </div>
+      <div id="events"></div>
+    </div>
+  </section>
+
+  <section id="tab-creds" style="display:none">
+    <div class="panel">
+      <h2>凭据中心 <span class="sub">查看明文会写入审计日志，30 秒后或离开页面时自动隐藏</span></h2>
+      <div id="creds"></div>
+    </div>
+  </section>
+
+  <section id="tab-decoys" style="display:none">
+    <div class="panel"><h2>诱饵与蜜标</h2>
+      <div class="filters"><button class="btn" id="rotate-decoys">轮换全部诱饵（新 lure_id）</button></div>
+      <div id="decoys"></div></div>
+    <div class="panel"><h2>触发记录</h2><div id="triggers"></div></div>
+  </section>
+
+  <section id="tab-analysis" style="display:none">
+    <div class="panel"><h2>分析发现 <span class="sub">规则引擎 / ATT&CK</span></h2>
+      <div class="filters"><button id="run-analyze">立即分析</button></div>
+      <div id="findings"></div></div>
+    <div class="panel"><h2>攻击活动（Campaign 候选）</h2><div id="campaigns"></div></div>
+    <div class="panel"><h2>跨实例关联候选 <span class="sub">按客户端指纹，不把相同 IP 视为同一攻击者</span></h2>
+      <div id="crossinstance"></div></div>
+  </section>
+
+  <section id="tab-graph" style="display:none">
+    <div class="panel">
+      <h2>攻击图谱与行为差异</h2>
+      <div class="filters"><input id="graph-campaign" placeholder="campaign_id（留空取最活跃）" style="width:360px">
+        <button id="load-graph">生成</button></div>
+      <div id="graph-summary" class="small"></div>
+      <div id="graph-svg" style="overflow:auto;margin-top:10px"></div>
+      <h2 style="margin-top:18px">行为差异</h2><div id="diff"></div>
+      <h2 style="margin-top:18px">进程树</h2><div id="process"></div>
+    </div>
+  </section>
+
+  <section id="tab-samples" style="display:none">
+    <div class="panel"><h2>上传样本与密码本分析 <span class="sub">不执行，仅静态分析</span></h2>
+      <div class="filters"><button id="load-samples">刷新</button></div><div id="samples"></div></div>
+  </section>
+
+  <section id="tab-personas" style="display:none">
+    <div class="panel"><h2>Persona 与虚拟网络拓扑</h2><div id="personas"></div></div>
+  </section>
+
+  <section id="tab-simulators" style="display:none">
+    <div class="panel"><h2>模拟器目录与完整度评级</h2><div id="simulators"></div></div>
+  </section>
+
+  <section id="tab-ports" style="display:none">
+    <div class="panel"><h2>全端口服务目录</h2>
+      <p class="section-note">1–65535 全端口映射：优先使用 nmap/IANA 常用服务与默认开源软件；
+        无注册服务的端口按 IANA 区间诚实标记。热门请求端口与对应后端常驻策略见下方。</p>
+      <div class="filters">
+        <input id="port-search" placeholder="端口号 / 服务名 / 软件名，例如 22、nginx、redis" style="width:360px">
+        <button class="btn primary" id="load-ports">查询</button>
+      </div>
+      <div id="port-summary" class="small muted"></div>
+      <div id="hotports"></div>
+      <h2>目录查询结果</h2><div id="port-results"></div>
+      <h2>冷门开源软件目录（按需部署候选）</h2>
+      <div class="filters">
+        <input id="soft-search" placeholder="软件名 / 镜像 / 端口 / 服务，例如 Caddy、Forgejo、502" style="width:360px">
+        <label class="small"><input type="checkbox" id="soft-verified" checked> 仅看已验证镜像</label>
+        <button class="btn" id="load-software">搜索软件</button>
+      </div>
+      <div id="soft-summary" class="small muted"></div>
+      <div id="soft-results"></div>
+      <h2>未部署真实后端的端口与候选项目</h2>
+      <div class="filters"><button class="btn primary" id="load-undeployed">分析未部署端口</button></div>
+      <div id="undeployed-summary" class="small muted"></div>
+      <div id="undeployed-results"></div>
+    </div>
+  </section>
+
+  <section id="tab-real" style="display:none">
+    <div class="filters">
+      <h2 class="page-heading">真实服务与运维</h2>
+      <span class="small muted" id="real-status" role="status"></span>
+      <label class="small"><input type="checkbox" id="real-auto" checked> 每 15 秒刷新</label>
+      <button type="button" id="real-refresh">立即刷新</button>
+    </div>
+    <div class="panel">
+      <h2>动态后端 <span class="sub">管理器记录 · 只读</span></h2>
+      <p class="section-note">运行状态与内部端点来自后端管理器，不代表实际可达性。漏洞实验室与 Lumen 单独标记，不提供访问链接。</p>
+      <div id="backend-summary" class="summary"></div>
+      <div class="filters">
+        <input type="search" id="backend-search" aria-label="搜索服务、镜像或端口" placeholder="搜索服务、镜像或端口">
+        <select id="backend-filter" aria-label="筛选动态后端">
+          <option value="all">全部后端</option><option value="running">运行中</option>
+          <option value="disabled">已禁用</option><option value="cooldown">冷却中</option>
+          <option value="stopped">未运行</option><option value="pinned">常驻</option>
+          <option value="lab">漏洞实验室</option><option value="lumen">Lumen</option>
+        </select>
+        <span class="small muted" id="backend-count"></span>
+      </div>
+      <div id="backends-error" role="alert"></div><div id="backends" class="list"></div>
+    </div>
+    <div class="grid">
+      <div class="panel"><h2>运行中的容器 <span class="sub">Docker 快照</span></h2>
+        <p class="section-note">Gitea（65532）与 Grafana（65533）可从此处打开；探测与认证结果见“监控”页。</p>
+        <div id="container-summary" class="summary small"></div>
+        <div id="real-error" role="alert"></div><div id="real" class="list"></div>
+      </div>
+      <div class="panel"><h2>操作审计 <span class="sub">最近 20 条</span></h2>
+        <p class="section-note">仅显示本地时间与操作名称，不显示操作人或详情。</p>
+        <div id="audit-error" role="alert"></div><div id="audit" class="list"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-monitor" style="display:none">
+    <div class="panel"><h2>全量监控</h2>
+      <p class="section-note">Prometheus + Alertmanager + node-exporter + 容器/蜜罐指标。Grafana 仪表盘：<a id="grafana-link" target="_blank" rel="noopener noreferrer">打开</a></p>
+      <div id="monitor"></div>
+      <h2 style="margin-top:18px">动态协议路由（临时端口映射）</h2>
+      <div id="routing"></div></div>
+  </section>
+
+  <section id="tab-ai" style="display:none">
+    <div class="panel"><h2>AI / 自动化攻击分析</h2>
+      <p class="section-note">默认离线规则摘要；在 ai.env 配置 OPENAI_API_KEY 后可用任意 OpenAI 兼容模型（/chat/completions）生成带证据引用的分析。模型不接触主机控制。</p>
+      <div class="filters"><input id="ai-campaign" placeholder="campaign_id" style="width:360px">
+        <button class="btn primary" id="gen-ai">生成分析</button>
+        <button class="btn" id="load-ai">加载最近</button></div>
+      <div id="ai"></div>
+      <h2 style="margin-top:22px">未知端口 LLM 自动响应记录</h2>
+      <div id="llmunknown"></div></div>
+  </section>
+
+  <section id="tab-integrity" style="display:none">
+    <div class="panel"><h2>证据完整性</h2><div id="integrity"></div></div>
+  </section>
+
+  <section id="tab-settings" style="display:none">
+    <div class="panel">
+      <h2>动态后端策略 <span class="sub">保存后重启 hp-core 生效</span></h2>
+      <p class="section-note">仅在隔离环境中启用。请提前准备镜像。每项可填写多个 TCP 端口，用逗号分隔。专用模拟器与管理端口受到保护。</p>
+      <form id="dyn-form">
+        <div class="list" id="dyn-profiles"></div>
+        <div class="filters" id="dyn-tuning" style="margin-top:16px"></div>
+        <div class="filters">
+          <button id="dyn-save" class="btn primary" disabled>保存后端配置</button>
+          <button type="button" class="btn" id="load-backend-policy">重新读取</button>
+          <span id="dyn-status" role="status" class="small muted"></span>
+        </div>
+      </form>
+    </div>
+    <div class="panel">
+      <h2>LLM / OpenAI 兼容配置</h2>
+      <p class="section-note">保存到 <code>/opt/honeypot/config/ai.env</code>（0600），运行时立即生效；API Key 不会回显。兼容 OpenAI、DeepSeek、Qwen、vLLM、Azure OpenAI。</p>
+      <div class="filters">
+        <input id="llm-base" placeholder="Base URL，例如 https://api.openai.com/v1" style="width:380px">
+        <input id="llm-key" type="password" placeholder="API Key" style="width:260px">
+      </div>
+      <div class="filters">
+        <input id="llm-model" list="llm-models" placeholder="模型，例如 gpt-4o-mini" style="width:260px">
+        <datalist id="llm-models"></datalist>
+        <button class="btn" id="fetch-llm-models">获取模型列表</button>
+        <label class="small"><input type="checkbox" id="llm-json" checked> JSON mode</label>
+        <label class="small"><input type="checkbox" id="llm-server-first"> 无首包也生成 banner</label>
+        <select id="llm-auth">
+          <option value="Authorization">Authorization: Bearer</option>
+          <option value="api-key">api-key (Azure)</option>
+        </select>
+        <button class="btn primary" id="save-llm-config">保存配置</button>
+      </div>
+      <div id="llm-config-status" class="small muted"></div>
+    </div>
+    <div class="panel">
+      <h2>模拟登录策略</h2>
+      <p class="section-note">每次登录尝试独立按概率判定成功；失败时返回对应协议的真实认证错误（SSH 拒绝、FTP 530、SMTP 535、MySQL 1045 等）。诱饵/蜜标凭据默认始终成功，以便追踪凭据复用。</p>
+      <div class="filters">
+        <label class="small">成功率 <input id="auth-prob" type="number" min="0" max="100" step="1" style="width:80px"> %</label>
+        <label class="small"><input type="checkbox" id="auth-honeytoken" checked> 诱饵凭据始终成功</label>
+        <label class="small"><input type="checkbox" id="auth-single-password" checked> 同一 IP + 服务仅允许一个密码</label>
+        <button class="btn primary" id="save-auth-policy">保存策略</button>
+      </div>
+      <div class="filters">
+        <input id="auth-per-service" placeholder='按服务覆盖，JSON 示例：{"ssh":0.5,"http":0.3}' style="width:480px">
+      </div>
+      <div id="auth-status" class="small muted"></div>
+    </div>
+  </section>
+
+  <section id="tab-evidence" style="display:none">
+    <div class="panel">
+      <h2>证据包</h2>
+      <p class="section-note">生成包含事件、发现、凭据（脱敏）、诱饵、会话与哈希清单的 ZIP。PCAP 原始文件保留在服务器 pcap 目录。</p>
+      <div class="filters">
+        <input id="rep-campaign" placeholder="可选 campaign_id，留空导出最近 7 天">
+        <button class="btn primary" id="make-report">生成证据包</button>
+        <button class="btn" id="load-reports">刷新列表</button>
+      </div>
+      <div id="reports"></div>
+    </div>
+    <div class="panel"><h2>系统状态</h2><div id="status"></div></div>
+  </section>
+</main>
+
+<div class="modal" id="modal">
+  <div class="inner"><button class="close" id="close-modal">关闭</button><div id="modalbody"></div></div>
+</div>
+
+<script>__SCRIPT__</script></body></html>
