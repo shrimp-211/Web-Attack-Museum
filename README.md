@@ -205,6 +205,67 @@ Docker 直接发布原生端口，来源 IP 保留。容器日志由 `hp.real` �
   用户名，记作 `username_only`；Oracle TNS/TLS Web 应用的加密认证无法在不做 MITM 时
   恢复明文密码。
 
+### 新增的四个可选后端
+
+在 **设置 → 动态后端策略** 中勾选服务，填写入口端口和回收时间，保存并重启 hp-core。
+页面会标记待生效的更改。默认全部关闭，不会改写已有的 `dyn_backends.json`。
+运维页支持按端口筛选，显示启用状态、连接数、空闲回收时间和剩余冷却秒数。
+
+| 服务 | 镜像 | 默认 TCP 入口 → 容器端口 | 用途 |
+|---|---|---|---|
+| Caddy | `caddy:2-alpine` | 18090 → 8080 | 静态欢迎页 |
+| Apache HTTP Server | `httpd:2.4-alpine` | 18091 → 80 | 静态默认站点 |
+| NATS | `nats:2.12-alpine` | 4222 → 4222 | 服务端先发送 INFO，不开启持久化 |
+| Valkey | `valkey/valkey:8.1-alpine` | 6380 → 6379 | 仅允许 PING、HELLO、GET、EXISTS，不持久化 |
+
+启用前在隔离的 Linux Docker 主机上预拉取所选镜像。以下命令准备全部四个并进行独立冒烟测试。
+测试使用随机命名的临时容器和 internal 网络，无宿主端口映射，不读取运行配置。
+
+```bash
+docker pull caddy:2-alpine
+docker pull httpd:2.4-alpine
+docker pull nats:2.12-alpine
+docker pull valkey/valkey:8.1-alpine
+python3 tests/smoke_profiles.py
+```
+
+新后端使用独立的 `hp-profile-<服务名>` internal 网络和只读根文件系统，无宿主目录挂载。
+同一服务的多个入口共享一个容器，NATS 客户端可以彼此通信。仅用于隔离的实验环境，勿接入业务数据。
+动态接入依赖现有 TCP 分发器和 Docker，启用后无需额外发布容器端口。
+`dynamic_backends.enabled` 总开关和 `auto_pull` 继续有效，默认缺少镜像时回退模拟器。
+
+也可以合并下面的片段到 `config/settings.json` 的 `dynamic_backends` 对象。完整默认值见
+[配置模板](config/settings.template.json)。每项允许 1–16 个不同的端口，`ttl` 范围 60–604800 秒。
+管理、保留、专用模拟、已有显式映射等端口发生冲突时，控制台拒绝保存。
+自定义定义与内置名称冲突时，保留已有定义。手动修改配置后若校验失败，动态后端管理器会停用并记录启动错误。
+
+```json
+{
+  "profiles": {
+    "caddy": {"enabled": true, "ports": [18090, 18092], "ttl": 900},
+    "nats": {"enabled": true, "ports": [4222], "ttl": 600}
+  },
+  "max_connections_per_service": 12,
+  "failure_cooldown": 45
+}
+```
+
+| 参数 | 默认值 | 含义 |
+|---|---:|---|
+| `acquire_timeout` | 25 | 客户端等待后端就绪的秒数，超时后后台启动工作可能继续 |
+| `connect_timeout` | 6 | 代理建立 TCP 连接的超时秒数 |
+| `proxy_idle_timeout` | 600 | 双向均无数据时的超时秒数 |
+| `buffer_bytes` | 65536 | 每次转发读取的最大字节数 |
+| `failure_cooldown` | 30 | 启动失败后暂停重试的秒数，0 关闭 |
+| `sweep_interval` | 30 | 空闲回收检查间隔秒数 |
+| `max_connections_per_service` | 0 | 每服务连接上限，含等待启动的连接，0 不单独限制 |
+
+认证后的 `GET /api/backends/policy` 返回可编辑的 `config` 和版本 `revision`。
+`POST` 使用 JSON 提交这两个字段，版本过期返回 409，参数错误返回 400。
+该接口不接受镜像、命令、挂载和环境变量。运行状态可查询 `/api/backends`，
+Prometheus 新增 `hp_dyn_backend_enabled`、`hp_dyn_backend_connections` 和 `hp_dyn_backend_retry_seconds`。
+离线回归可执行 `python3 tests/test_backends_local.py`。
+
 ### 全量监控
 
 - **Prometheus**（127.0.0.1:9090）抓取 11 个目标：prometheus、node-exporter、hp-core、

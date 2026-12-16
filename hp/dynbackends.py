@@ -16,8 +16,8 @@ import threading
 import time
 from pathlib import Path
 
-from . import labpolicy
-from .util import campaign_id, event_id, iso, now
+from . import backend_profiles, labpolicy
+from .util import event_id, iso, now
 
 log = logging.getLogger("hp.dynbackends")
 
@@ -45,6 +45,14 @@ class DynamicBackends:
         self.lock = threading.RLock()
         self.per_lock: dict[str, threading.Lock] = {}
         self.defs, self.port_map = self._load_defs()
+        self.base_defs, self.base_ports = self.defs.copy(), self.port_map.copy()
+        self.policy = self.validate_policy(self.cfg)
+        backend_profiles.install(self.policy, self.defs, self.port_map)
+        self.connections: dict[str, int] = {}
+        self.starting: set[str] = set()
+        self.reserved: set[str] = set()
+        self.stopping: set[str] = set()
+        self.retry_at: dict[str, float] = {}
         self.running: dict[str, dict] = {}
         self.started_at: dict[str, float] = {}
         self.last_used: dict[str, float] = {}
@@ -56,6 +64,31 @@ class DynamicBackends:
         self._thread = None
 
     # ---- config ----------------------------------------------------------
+    def validate_policy(self, cfg):
+        return backend_profiles.options(cfg, self.core.settings, self.base_defs, self.base_ports)
+
+    def mapped_service(self, port: int) -> str:
+        service = self.port_map.get(port)
+        return service if service and self.enabled_for(service, port) else ""
+
+    def acquire(self, service: str) -> bool:
+        with self.lock:
+            limit = self.policy["max_connections_per_service"]
+            count = self.connections.get(service, 0)
+            if (service in self.stopping or (limit and count >= limit)
+                    or self.retry_at.get(service, 0) > time.monotonic()):
+                return False
+            self.connections[service] = count + 1
+            return True
+
+    def release(self, service: str):
+        with self.lock:
+            self.connections[service] -= 1
+            if not self.connections[service]:
+                del self.connections[service]
+            if service in self.running:
+                self.touch(service)
+
     def _load_defs(self) -> tuple[dict, dict]:
         candidates = []
         try:
@@ -84,7 +117,7 @@ class DynamicBackends:
                             definition.update(enabled=False, pinned=False)
                     return defs, port_map
             except Exception as exc:
-                log.warning("load %s failed: %s", p, exc)
+                raise ValueError(f"invalid backend file: {p}") from exc
         return {}, {}
 
     @staticmethod
@@ -184,129 +217,178 @@ class DynamicBackends:
         if not self.enabled_for(service):
             return None
         d = self.defs[service]
-        lk = self._lock_for(service)
-        with lk:
-            name = self._name(service)
-            host = self._ip(name)
-            insp = self._inspect(name)
-            running = bool(insp and insp.get("State", {}).get("Running"))
-            if not running:
-                self._enforce_cap(service)
-                image = str(d.get("image", ""))
-                if not image:
+        with self._lock_for(service):
+            if self.retry_at.get(service, 0) > time.monotonic():
+                return None
+            with self.lock:
+                if service in self.stopping:
                     return None
-                chk = self._docker(["image", "inspect", image], timeout=10)
-                if chk.returncode != 0:
-                    if not self.cfg.get("auto_pull", True):
-                        self.errors_total += 1
-                        self._event("ERROR", service,
-                                    {"action": "image_missing", "image": image})
-                        return None
-                    pull = self._docker(["pull", image], timeout=300)
-                    if pull.returncode != 0:
-                        self.errors_total += 1
-                        self._event("ERROR", service,
-                                    {"action": "pull_failed", "image": image,
-                                     "error": (pull.stderr or pull.stdout)[-400:]})
-                        return None
-                self._docker(["rm", "-f", name], timeout=15)
-                net = str(d.get("network", "hp-real"))
-                if net.startswith("hp-") and net != "hp-real":
-                    try:
-                        self._docker(["network", "inspect", net], timeout=10)
-                    except Exception:
-                        pass
-                    else:
-                        chk = self._docker(["network", "inspect", net], timeout=10)
-                        if chk.returncode != 0:
-                            self._docker(["network", "create", "--internal", net],
-                                         timeout=15)
-                args = ["run", "-d", "--name", name,
-                        "--network", net,
-                        "--restart", "no",
-                        "--memory", str(d.get("memory", "96m")),
-                        "--memory-swap", str(d.get("memory", "96m")),
-                        "--cpus", str(d.get("cpus", "0.3")),
-                        "--pids-limit", str(d.get("pids", 128)),
-                        "--cap-drop", "ALL"]
-                if d.get("read_only"):
-                    args += ["--read-only"]
-                for t in d.get("tmpfs", []) or []:
-                    args += ["--tmpfs", str(t)]
-                for u in d.get("ulimits", []) or []:
-                    args += ["--ulimit", str(u)]
-                for so in d.get("security_opt", []) or []:
-                    args += ["--security-opt", str(so)]
-                if d.get("runtime"):
-                    args += ["--runtime", str(d["runtime"])]
-                if d.get("blkio_weight"):
-                    args += ["--blkio-weight", str(d["blkio_weight"])]
-                for cap in d.get("caps", []) or []:
-                    args += ["--cap-add", str(cap)]
-                args += ["--security-opt", "no-new-privileges",
-                         "--log-driver", "json-file",
-                         "--log-opt", "max-size=10m", "--log-opt", "max-file=2"]
-                for v in d.get("volumes", []) or []:
-                    args += ["-v", str(v)]
-                for k, v in (d.get("env", {}) or {}).items():
-                    args += ["-e", f"{k}={v}"]
-                args += [image] + [str(x) for x in (d.get("command", []) or [])]
-                out = self._docker(args, timeout=60)
-                if out.returncode != 0:
+                self.starting.add(service)
+            try:
+                ep = self._ensure_locked(service, d)
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                self.errors_total += 1
+                self._event("ERROR", service, {"action": "docker_error", "type": type(exc).__name__})
+                ep = None
+            finally:
+                with self.lock:
+                    self.starting.discard(service)
+                    self.reserved.discard(service)
+            if ep:
+                self.retry_at.pop(service, None)
+            else:
+                self.retry_at[service] = time.monotonic() + self.policy["failure_cooldown"]
+            return ep
+
+    def _ensure_locked(self, service: str, d: dict) -> dict | None:
+        name = self._name(service)
+        insp = self._inspect(name)
+        net = str(d.get("network", "hp-real"))
+        if d.get("profile"):
+            check = self._docker(["network", "inspect", net], timeout=10)
+            if check.returncode:
+                self._docker(["network", "create", "--internal", net], timeout=15)
+                check = self._docker(["network", "inspect", net], timeout=10)
+            if check.returncode or not json.loads(check.stdout)[0].get("Internal"):
+                self.errors_total += 1
+                self._event("ERROR", service, {"action": "network_not_internal"})
+                return None
+            if insp and ((insp["Config"].get("Labels") or {}).get("hp.profile") != service
+                         or insp["Config"].get("Image") != d["image"]
+                         or set(insp["NetworkSettings"]["Networks"]) != {net}):
+                self.errors_total += 1
+                self._event("ERROR", service, {"action": "profile_conflict"})
+                return None
+        host = (insp or {}).get("NetworkSettings", {}).get("Networks", {}).get(net, {}).get("IPAddress", "")
+        running = bool(insp and insp.get("State", {}).get("Running"))
+        if not running:
+            with self.lock:
+                self.running.pop(service, None)
+                self.started_at.pop(service, None)
+                self.last_used.pop(service, None)
+            image = str(d.get("image", ""))
+            if not image:
+                return None
+            chk = self._docker(["image", "inspect", image], timeout=10)
+            if chk.returncode != 0:
+                if not self.cfg.get("auto_pull", False):
                     self.errors_total += 1
                     self._event("ERROR", service,
-                                {"action": "start_failed",
-                                 "error": (out.stderr or out.stdout)[-400:]})
+                                {"action": "image_missing", "image": image})
                     return None
-                host = ""
-                timeout = float(d.get("readiness_timeout", self.start_timeout))
-                end = time.time() + timeout
-                while time.time() < end and not host:
-                    host = self._ip(name)
-                    if host:
-                        break
-                    time.sleep(0.25)
-                self.starts_total += 1
-                self._event("PROBE", service,
-                            {"action": "started", "container": name,
-                             "image": image, "host": host})
-            if not host:
-                self.errors_total += 1
+                pull = self._docker(["pull", image], timeout=300)
+                if pull.returncode != 0:
+                    self.errors_total += 1
+                    self._event("ERROR", service,
+                                {"action": "pull_failed", "image": image,
+                                 "error": (pull.stderr or pull.stdout)[-400:]})
+                    return None
+            if not self._reserve(service):
+                self._event("ERROR", service, {"action": "capacity_exhausted"})
                 return None
-            port = int(d.get("container_port", 0))
-            if not port or not self._ready(host, port,
-                                           float(d.get("readiness_timeout", self.start_timeout))):
+            if insp:
+                self._docker(["rm", "-f", name], timeout=15)
+            if not d.get("profile") and net.startswith("hp-") and net != "hp-real":
+                if self._docker(["network", "inspect", net], timeout=10).returncode:
+                    self._docker(["network", "create", "--internal", net], timeout=15)
+            args = ["run", "-d", "--name", name,
+                    "--network", net,
+                    "--restart", "no",
+                    "--memory", str(d.get("memory", "96m")),
+                    "--memory-swap", str(d.get("memory", "96m")),
+                    "--cpus", str(d.get("cpus", "0.3")),
+                    "--pids-limit", str(d.get("pids", 128)),
+                    "--cap-drop", "ALL"]
+            if d.get("profile"):
+                args += ["--label", "hp.profile=" + service]
+                if d.get("user"):
+                    args += ["--user", d["user"]]
+            if d.get("read_only"):
+                args += ["--read-only"]
+            for t in d.get("tmpfs", []) or []:
+                args += ["--tmpfs", str(t)]
+            for u in d.get("ulimits", []) or []:
+                args += ["--ulimit", str(u)]
+            for so in d.get("security_opt", []) or []:
+                args += ["--security-opt", str(so)]
+            if d.get("runtime"):
+                args += ["--runtime", str(d["runtime"])]
+            if d.get("blkio_weight"):
+                args += ["--blkio-weight", str(d["blkio_weight"])]
+            for cap in d.get("caps", []) or []:
+                args += ["--cap-add", str(cap)]
+            args += ["--security-opt", "no-new-privileges",
+                     "--log-driver", "json-file",
+                     "--log-opt", "max-size=10m", "--log-opt", "max-file=2"]
+            for v in d.get("volumes", []) or []:
+                args += ["-v", str(v)]
+            for k, v in (d.get("env", {}) or {}).items():
+                args += ["-e", f"{k}={v}"]
+            args += [image] + [str(x) for x in (d.get("command", []) or [])]
+            out = self._docker(args, timeout=60)
+            if out.returncode != 0:
                 self.errors_total += 1
                 self._event("ERROR", service,
-                            {"action": "readiness_failed", "host": host, "port": port})
+                            {"action": "start_failed",
+                             "error": (out.stderr or out.stdout)[-400:]})
                 return None
-            ep = {"service": service, "host": host, "port": port,
-                  "container": name, "image": d.get("image", "")}
-            self.running[service] = ep
+            host = ""
+            insp = None
+            timeout = float(d.get("readiness_timeout", self.start_timeout))
+            end = time.time() + timeout
+            while time.time() < end and not host:
+                host = self._ip(name)
+                if host:
+                    break
+                time.sleep(0.25)
+            self.starts_total += 1
+            self._event("PROBE", service,
+                        {"action": "started", "container": name,
+                         "image": image, "host": host})
+        if running and service not in self.running and not self._reserve(service):
+            return None
+        port = int(d.get("container_port", 0))
+        timeout = float(d.get("readiness_timeout", self.start_timeout))
+        if not host or not port or not self._ready(host, port, timeout):
+            if not running:
+                self._docker(["rm", "-f", name], timeout=15)
+            self.errors_total += 1
+            self._event("ERROR", service,
+                        {"action": "readiness_failed", "host": host, "port": port})
+            return None
+        ep = {"service": service, "host": host, "port": port,
+              "container": name, "image": d.get("image", "")}
+        started = 0.0
+        try:
+            started_s = str((insp or {}).get("State", {}).get("StartedAt", ""))
+            if started_s:
+                import datetime as _dt
+                started = _dt.datetime.fromisoformat(
+                    started_s.replace("Z", "+00:00")).timestamp()
+        except Exception:
             started = 0.0
-            try:
-                started_s = str((insp or {}).get("State", {}).get("StartedAt", ""))
-                if started_s:
-                    import datetime as _dt
-                    started = _dt.datetime.fromisoformat(
-                        started_s.replace("Z", "+00:00")).timestamp()
-            except Exception:
-                started = 0.0
+        with self.lock:
+            self.running[service] = ep
             self.started_at[service] = started or time.time()
             self.last_used[service] = time.time()
-            return dict(ep)
+        return dict(ep)
 
-    def _enforce_cap(self, incoming: str):
-        pinned = self.pinned | {s for s, d in self.defs.items() if d.get("pinned")}
+    def _reserve(self, service: str) -> bool:
+        # Claim capacity before Docker run, including other in-flight starts.
         with self.lock:
-            active = [s for s in self.running if s != incoming]
-        if len(active) < self.max_running:
-            return
-        victims = [s for s in active if s not in pinned]
-        victims.sort(key=lambda s: self.last_used.get(s, 0))
-        while active and len(active) >= self.max_running and victims:
-            self.stop(victims.pop(0))
-            active.pop(0)
+            active = set(self.running) | self.reserved
+            if service in active or len(active) < self.max_running:
+                self.reserved.add(service)
+                return True
+            victims = [s for s in self.running if s not in self.starting
+                       and s not in self.stopping and not self.connections.get(s)
+                       and s not in self.pinned and not self.defs[s].get("pinned")]
+            if not victims:
+                return False
+            victim = min(victims, key=lambda s: self.last_used.get(s, 0))
+            self.reserved.add(service)
+            self.stopping.add(victim)
+        return self._remove(victim)
 
     def deploy_catalog(self, name: str) -> dict:
         """Register and start a catalog software entry on its internal port."""
@@ -369,20 +451,41 @@ class DynamicBackends:
     def touch(self, service: str):
         self.last_used[self.normalize(service)] = time.time()
 
-    def stop(self, service: str):
+    def stop(self, service: str) -> bool:
         service = self.normalize(service)
+        with self.lock:
+            if (service not in self.running or self.connections.get(service)
+                    or service in self.starting or service in self.stopping):
+                return False
+            self.stopping.add(service)
+        return self._remove(service)
+
+    def _remove(self, service: str) -> bool:
         name = self._name(service)
         try:
-            self._docker(["rm", "-f", name], timeout=20)
-            self.stops_total += 1
-        except Exception:
+            out = self._docker(["rm", "-f", name], timeout=20)
+            if out.returncode and "No such container" not in out.stderr:
+                self.errors_total += 1
+                return False
+            with self.lock:
+                self.stops_total += 1
+                self.running.pop(service, None)
+                self.started_at.pop(service, None)
+                self.last_used.pop(service, None)
+            self._event("EXIT", service, {"action": "stopped", "container": name})
+            return True
+        except (OSError, subprocess.SubprocessError):
             self.errors_total += 1
-        self.running.pop(service, None)
-        self.started_at.pop(service, None)
-        self.last_used.pop(service, None)
-        self._event("EXIT", service, {"action": "stopped", "container": name})
+            return False
+        finally:
+            with self.lock:
+                self.stopping.discard(service)
 
     def status(self) -> list[dict]:
+        with self.lock:
+            return self._status()
+
+    def _status(self) -> list[dict]:
         out = []
         for service, d in self.defs.items():
             ep = self.running.get(service) or {}
@@ -390,6 +493,11 @@ class DynamicBackends:
             out.append({
                 "service": service, "container": self._name(service),
                 "image": d.get("image", ""), "running": running,
+                "enabled": self.enabled_for(service),
+                "connections": self.connections.get(service, 0),
+                "ports": d.get("ports") or [p for p, key in self.port_map.items() if key == service],
+                "ttl": d.get("ttl", self.default_ttl),
+                "retry_in": max(0, round(self.retry_at.get(service, 0) - time.monotonic())),
                 "pinned": service in self.pinned or bool(d.get("pinned")),
                 "last_used": self.last_used.get(service, 0),
                 "endpoint": f"{ep.get('host', '')}:{ep.get('port', '')}" if ep else "",
@@ -400,8 +508,7 @@ class DynamicBackends:
     def stats(self) -> dict:
         with self.lock:
             return {"running": len(self.running),
-                    "pinned": len(self.pinned) + sum(
-                        1 for d in self.defs.values() if d.get("pinned")),
+                    "pinned": len(self.pinned | {s for s, d in self.defs.items() if d.get("pinned")}),
                     "starts_total": self.starts_total,
                     "stops_total": self.stops_total,
                     "errors_total": self.errors_total,
@@ -435,10 +542,10 @@ class DynamicBackends:
             cat = None
         for p, a in sorted(agg.items(), key=lambda kv: -kv[1]["hits"])[:limit]:
             info = cat.lookup(p) if cat else {"service": "", "software": None}
-            service = self.resolve(p, a.get("observed_service", ""))
-            if not self.enabled_for(service, p):
-                service = ""
-            st = status.get(service) or status.get(self.resolve(p, info.get("service", "")))
+            service = next((self.resolve(p, cand) for cand in
+                            (a.get("observed_service", ""), info.get("service", ""))
+                            if self.enabled_for(cand, p)), "")
+            st = status.get(service)
             out.append({**{k: v for k, v in a.items() if k != "_best"},
                         "service": info.get("service", ""),
                         "software": info.get("software"),
@@ -449,7 +556,9 @@ class DynamicBackends:
     # ---- background ------------------------------------------------------
     def _pin_hot_services(self):
         # Explicitly pinned definitions are always-on.
-        for s, d in self.defs.items():
+        with self.lock:
+            entries = list(self.defs.items())
+        for s, d in entries:
             if d.get("pinned") and d.get("enabled", True):
                 self.pinned.add(s)
                 try:
@@ -464,13 +573,11 @@ class DynamicBackends:
             return
         seen = []
         for h in hot:
-            service = self.normalize(h.get("observed_service", ""))
-            if service and service in self.defs and service not in seen:
+            service = self.resolve(h["port"], h.get("observed_service", ""))
+            if (service not in seen and service not in self.pinned
+                    and self.enabled_for(service, h["port"]) and not self.defs[service].get("ports")):
                 seen.append(service)
-        for s in seen[:self.max_pinned]:
-            d = self.defs.get(s, {})
-            if not d.get("enabled", True) or d.get("ports"):
-                continue
+        for s in seen[:max(0, self.max_pinned - len(self.pinned))]:
             self.pinned.add(s)
             try:
                 self.ensure(s)
@@ -483,7 +590,9 @@ class DynamicBackends:
         while not self._stop.is_set():
             try:
                 nowt = time.time()
-                for service, ep in list(self.running.items()):
+                with self.lock:
+                    services = list(self.running)
+                for service in services:
                     d = self.defs.get(service, {})
                     reset_interval = float(d.get("reset_interval", 0) or 0)
                     if reset_interval > 0:
@@ -492,7 +601,8 @@ class DynamicBackends:
                             self._event("PROBE", service,
                                         {"action": "scheduled_reset",
                                          "age_seconds": int(age)})
-                            self.stop(service)
+                            if not self.stop(service):
+                                continue
                             if service in self.pinned or d.get("pinned"):
                                 try:
                                     self.ensure(service)
@@ -504,8 +614,8 @@ class DynamicBackends:
                     if not pinned and nowt - self.last_used.get(service, 0) > ttl:
                         self.stop(service)
             except Exception:
-                pass
-            self._stop.wait(30)
+                log.exception("dynamic backend sweep failed")
+            self._stop.wait(self.policy["sweep_interval"])
 
     def start(self):
         if not self.enabled:
@@ -518,3 +628,7 @@ class DynamicBackends:
 
     def stop_all(self):
         self._stop.set()
+        with self.lock:
+            ephemeral = [key for key in self.running if self.defs[key].get("profile")]
+        for key in ephemeral:
+            self.stop(key)

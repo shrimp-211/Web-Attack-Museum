@@ -104,6 +104,7 @@ class Core:
             self.dynbackends = DynamicBackends(self)
             self.dynbackends.start()
         except Exception:
+            log.exception("Dynamic backends disabled due to initialization error")
             self.dynbackends = None
         try:
             from .synwatch import SynWatcher

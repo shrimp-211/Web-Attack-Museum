@@ -151,7 +151,9 @@ class Dispatcher:
             dedicated = dest_port in http.DEDICATED or dest_port in (25565, 25575, 25577)
             shared = dest_port in http.SHARED
             dyn = None
-            if not (dedicated or shared):
+            manager = getattr(self.core, "dynbackends", None)
+            mapped = manager.mapped_service(dest_port) if hasattr(manager, "mapped_service") else ""
+            if not (dedicated or shared or mapped):
                 try:
                     dyn = self.core.router.lookup(dest_port)
                 except Exception:
@@ -214,7 +216,8 @@ class Dispatcher:
                 except Exception as exc:
                     sess.emit("ERROR", {"detail": "tls_handshake_failed", "error": str(exc)[:200]})
                     return
-            elif dest_port in SERVER_FIRST_PORTS:
+            elif dest_port in SERVER_FIRST_PORTS or (
+                    mapped and not shared and manager.definition(mapped).get("server_first")):
                 prefix = b""
             else:
                 prefix = await self._peek(reader, sess, 16, min(handshake_timeout, 4.0))
@@ -259,7 +262,7 @@ class Dispatcher:
             # port (or the protocol already detected on it).  The client is
             # held while the container starts; if it fails we fall through to
             # the normal simulator path.
-            backend_service = dyn_service
+            backend_service = mapped or dyn_service
             if not backend_service:
                 det = None
                 if prefix:
@@ -275,11 +278,11 @@ class Dispatcher:
                         backend_service = cand.get("service")
                     except Exception:
                         backend_service = None
+            ctxobj = Ctx(self.core, persona, sess, reader, writer, dest_port, prefix, tls)
             if (backend_service and backend_service not in ("tls", "unknown", "unassigned")
                     and getattr(self.core, "dynbackends", None) is not None):
-                ctx0 = Ctx(self.core, persona, sess, reader, writer, dest_port, prefix, tls)
-                if await try_backend(ctx0, backend_service, prefix=prefix,
-                                     reason="port-catalog"):
+                if await try_backend(ctxobj, backend_service, prefix=prefix,
+                                     reason="port-map" if mapped else "port-catalog"):
                     reason = "real-backend"
                     return
             handler = (self.core.router.handler_for(dyn_service)
@@ -295,7 +298,6 @@ class Dispatcher:
             if handler is None:
                 from .sim.generic import generic_handler
                 handler = generic_handler
-            ctxobj = Ctx(self.core, persona, sess, reader, writer, dest_port, prefix, tls)
             await handler(ctxobj)
             reason = "handler_end"
         except asyncio.CancelledError:

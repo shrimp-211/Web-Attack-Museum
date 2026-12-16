@@ -38,7 +38,36 @@
     "ttl": 1800,
     "start_timeout": 20,
     "auth_log": "/var/lib/hp-dynamic-auth/auth.jsonl",
-    "auto_pull": false
+    "auto_pull": false,
+    "acquire_timeout": 25,
+    "connect_timeout": 6,
+    "proxy_idle_timeout": 600,
+    "buffer_bytes": 65536,
+    "failure_cooldown": 30,
+    "sweep_interval": 30,
+    "max_connections_per_service": 0,
+    "profiles": {
+      "caddy": {
+        "enabled": false,
+        "ports": [18090],
+        "ttl": 1800
+      },
+      "apache": {
+        "enabled": false,
+        "ports": [18091],
+        "ttl": 1800
+      },
+      "nats": {
+        "enabled": false,
+        "ports": [4222],
+        "ttl": 1800
+      },
+      "valkey": {
+        "enabled": false,
+        "ports": [6380],
+        "ttl": 1800
+      }
+    }
   },
   "capture": {
     "pcap": true,

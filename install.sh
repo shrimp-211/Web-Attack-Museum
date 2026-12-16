@@ -36,7 +36,10 @@ if [ "$SRC_DIR" != "$INSTALL_DIR" ]; then
   cp -a "$SRC_DIR/tests" "$INSTALL_DIR/"
   cp -a "$SRC_DIR/real-services" "$INSTALL_DIR/" 2>/dev/null || true
   cp -a "$SRC_DIR/Dockerfile" "$SRC_DIR/.dockerignore" "$INSTALL_DIR/" 2>/dev/null || true
-  cp -a "$SRC_DIR/config/personas.json" "$INSTALL_DIR/config/"
+  cp -a "$SRC_DIR/config/"{personas,port_catalog_raw,software_catalog}.json "$INSTALL_DIR/config/"
+  if [ ! -e "$INSTALL_DIR/config/dyn_backends.json" ] && [ ! -e "$INSTALL_DIR/config/dyn_backends.template.json" ]; then
+    cp -a "$SRC_DIR/config/dyn_backends.json" "$INSTALL_DIR/config/"
+  fi
   cp -a "$SRC_DIR/config/settings.template.json" "$INSTALL_DIR/config/"
   cp -a "$SRC_DIR/config/ai.env.example" "$INSTALL_DIR/config/" 2>/dev/null || true
 else
