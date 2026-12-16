@@ -1,12 +1,12 @@
 """Prometheus metrics endpoint for the honeypot core (port 9101 by default)."""
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import threading
 import time
@@ -16,6 +16,14 @@ from .guard_log import note
 from .guards import BoundedHTTPServer
 
 log = logging.getLogger("hp.metrics")
+
+
+def _labels(**values) -> str:
+    """Escape dynamic values for Prometheus text exposition."""
+    def escape(value):
+        return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+    return "{" + ",".join(f'{key}="{escape(value)}"' for key, value in values.items()) + "}"
 
 
 def _meminfo() -> dict:
@@ -158,11 +166,21 @@ class MetricsServer(threading.Thread):
                 lines.append(f"# TYPE {name} gauge")
             lines.append(f"{name}{labels} {value}")
 
-        counts = {}
         try:
-            counts = core.reader.overview()
-        except Exception:
-            pass
+            counts = core.reader.metrics()
+        except sqlite3.Error:
+            # A failed read must not look like all stored evidence disappeared.
+            add("hp_metrics_db_up", 0)
+        else:
+            add("hp_metrics_db_up", 1)
+            for key in ("events", "creds", "decoys", "findings", "uploads", "triggers"):
+                name = "credentials" if key == "creds" else key
+                add(f"hp_{name}_total", counts[key + "_total"])
+            for row in counts["origins"]:
+                add("hp_events_by_origin", row["n"], _labels(origin=row["origin"]))
+            for row in counts["auth"]:
+                add("hp_real_auth_total", row["n"],
+                    _labels(service=row["service_id"], result=row["result"]))
         sessions = core.sessions.counts()
         mem = _meminfo()
         disk = shutil.disk_usage("/")
@@ -170,7 +188,6 @@ class MetricsServer(threading.Thread):
         add("hp_sessions_active", sessions.get("active", 0))
         add("hp_sessions_total", sessions.get("total", 0))
         add("hp_sessions_rejected", sessions.get("rejected", 0))
-        add("hp_events_total", counts.get("events_total", 0))
         guards = core.bus.guards.snapshot()
         add("hp_guard_pending", guards["pending"])
         add("hp_guard_observations_total", guards["total"])
@@ -182,11 +199,6 @@ class MetricsServer(threading.Thread):
         add("hp_udp_throttled_total", getattr(getattr(core.dispatcher, "_udp", None), "throttled", 0))
         add("hp_events_written_total", core.bus.written)
         add("hp_events_dropped_total", core.bus.dropped)
-        add("hp_credentials_total", counts.get("creds_total", 0))
-        add("hp_decoys_total", counts.get("decoys_total", 0))
-        add("hp_findings_total", counts.get("findings_total", 0))
-        add("hp_uploads_total", counts.get("uploads_total", 0))
-        add("hp_triggers_total", counts.get("triggers_total", 0))
         add("hp_memory_available_bytes", mem.get("MemAvailable", 0))
         add("hp_memory_total_bytes", mem.get("MemTotal", 0))
         add("hp_disk_free_bytes", disk.free)
@@ -194,28 +206,6 @@ class MetricsServer(threading.Thread):
         la = _loadavg()
         for i, v in enumerate(la):
             add(f"hp_load{i+1}", v)
-        try:
-            origins = core.reader.q("SELECT origin, COUNT(*) n FROM events GROUP BY origin")
-            for r in origins:
-                add("hp_events_by_origin", r["n"], f'{{origin="{r["origin"]}"}}')
-        except Exception:
-            pass
-        try:
-            rows = core.reader.q(
-                "SELECT service_id, json_extract(data,'$.success') ok, COUNT(*) n "
-                "FROM events WHERE origin='REAL' AND event_type='AUTH' "
-                "GROUP BY service_id, ok")
-            for r in rows:
-                if r["ok"] in (1, "1", True):
-                    result = "success"
-                elif r["ok"] in (0, "0", False):
-                    result = "failure"
-                else:
-                    result = "attempt"
-                add("hp_real_auth_total", r["n"],
-                    f'{{service="{r["service_id"]}",result="{result}"}}')
-        except Exception:
-            pass
         dyn = getattr(core, "dynbackends", None)
         if dyn is not None:
             try:
@@ -226,7 +216,7 @@ class MetricsServer(threading.Thread):
                 add("hp_dyn_backend_stops_total", st.get("stops_total", 0))
                 add("hp_dyn_backend_errors_total", st.get("errors_total", 0))
                 for row in st.get("services", []):
-                    labels = f'{{service="{row.get("service", "")}"}}'
+                    labels = _labels(service=row.get("service", ""))
                     add("hp_dyn_backend_up", int(bool(row.get("running"))), labels)
                     add("hp_dyn_backend_enabled", int(bool(row.get("enabled"))), labels)
                     add("hp_dyn_backend_connections", row.get("connections", 0), labels)
@@ -241,9 +231,9 @@ class MetricsServer(threading.Thread):
                     up = 1
             except OSError:
                 pass
-            add("hp_backend_up", up, f'{{service="{svc}"}}')
+            add("hp_backend_up", up, _labels(service=svc))
             add("hp_backend_probe_seconds", time.time() - started,
-                f'{{service="{svc}"}}')
+                _labels(service=svc))
         if core.llm_unknown:
             st = core.llm_unknown.stats()
             add("hp_llm_unknown_generated_total", st.get("generated", 0))
@@ -260,7 +250,7 @@ class MetricsServer(threading.Thread):
         running = 0
         for name, s in stats.items():
             running += 1
-            add("hp_container_memory_bytes", int(s["mem"]), f'{{name="{name}"}}')
-            add("hp_container_cpu_percent", s["cpu"], f'{{name="{name}"}}')
+            add("hp_container_memory_bytes", int(s["mem"]), _labels(name=name))
+            add("hp_container_cpu_percent", s["cpu"], _labels(name=name))
         add("hp_real_containers_running", running)
         return "\n".join(lines) + "\n"

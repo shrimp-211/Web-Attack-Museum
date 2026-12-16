@@ -13,6 +13,8 @@ from pathlib import Path
 
 from .event_context import describe
 from .guard_log import GuardLog
+# Preserve the public imports used by existing plugins and tools.
+from .reader import ReadBudgetExceeded, Reader
 from .util import canonical, sha256_hex, now
 
 SCHEMA = """
@@ -40,7 +42,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     client_fp TEXT,
     meta TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_sessions_src ON sessions(source_ip);
+CREATE INDEX IF NOT EXISTS idx_sessions_src_port ON sessions(source_ip, dest_port);
+CREATE INDEX IF NOT EXISTS idx_sessions_port_src ON sessions(dest_port, source_ip);
+CREATE INDEX IF NOT EXISTS idx_sessions_active ON sessions(status) WHERE status='active' AND ended IS NULL;
+DROP INDEX IF EXISTS idx_sessions_src;
 CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started);
 CREATE INDEX IF NOT EXISTS idx_sessions_campaign ON sessions(campaign_id);
 
@@ -68,8 +73,14 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id);
-CREATE INDEX IF NOT EXISTS idx_events_src ON events(source_ip);
-CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type);
+CREATE INDEX IF NOT EXISTS idx_events_src_ts ON events(source_ip, ts);
+CREATE INDEX IF NOT EXISTS idx_events_type_ts ON events(event_type, ts);
+CREATE INDEX IF NOT EXISTS idx_events_origin_ts ON events(origin, ts);
+CREATE INDEX IF NOT EXISTS idx_events_real_auth ON events(origin, event_type, ts)
+    WHERE origin='REAL' AND event_type='AUTH';
+-- Retire the old prefix indexes only after their replacements exist.
+DROP INDEX IF EXISTS idx_events_src;
+DROP INDEX IF EXISTS idx_events_type;
 CREATE INDEX IF NOT EXISTS idx_events_mc_ts ON events(ts) WHERE event_type='MC_ACTIVITY';
 
 CREATE TABLE IF NOT EXISTS credentials (
@@ -92,6 +103,7 @@ CREATE TABLE IF NOT EXISTS credentials (
 CREATE INDEX IF NOT EXISTS idx_creds_hmac ON credentials(password_hmac);
 CREATE INDEX IF NOT EXISTS idx_creds_session ON credentials(session_id);
 CREATE INDEX IF NOT EXISTS idx_creds_ts ON credentials(capture_ts);
+CREATE INDEX IF NOT EXISTS idx_creds_kind_ts ON credentials(synthetic, capture_ts DESC);
 
 CREATE TABLE IF NOT EXISTS auth_bindings (
     source_ip TEXT NOT NULL,
@@ -682,83 +694,3 @@ class EventBus:
             self._db.commit()
         except Exception:
             pass
-
-
-class ReadBudgetExceeded(sqlite3.OperationalError):
-    """A complete result set would exceed the in-memory query budget."""
-
-
-class Reader:
-    """Read-only query helpers used by the web console / analyzer."""
-
-    def __init__(self, db_path: Path):
-        self.db_path = str(db_path)
-
-    def conn(self) -> sqlite3.Connection:
-        c = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=10)
-        c.row_factory = sqlite3.Row
-        deadline = time.monotonic()+10
-        c.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
-        return c
-
-    def q(self, sql: str, args: tuple = ()) -> list[dict]:
-        c = self.conn()
-        try:
-            rows, remaining = [], 16*1024*1024
-            for row in c.execute(sql, args):
-                record = dict(row)
-                remaining -= sys.getsizeof(record) + sum(map(sys.getsizeof, row))
-                if remaining < 0 or len(rows) >= 50000:
-                    raise ReadBudgetExceeded("query too large")
-                rows.append(record)
-            return rows
-        finally:
-            c.close()
-
-    def one(self, sql: str, args: tuple = ()) -> dict | None:
-        rows = self.q(sql, args)
-        return rows[0] if rows else None
-
-    # convenience
-    def overview(self) -> dict:
-        c = self.conn()
-        try:
-            def scalar(sql, args=()):
-                r = c.execute(sql, args).fetchone()
-                return r[0] if r else 0
-            out = {
-                "sessions_total": scalar("SELECT COUNT(*) FROM sessions"),
-                "sessions_active": scalar("SELECT COUNT(*) FROM sessions WHERE status='active' AND ended IS NULL"),
-                "sessions_24h": scalar("SELECT COUNT(*) FROM sessions WHERE started > ?", (now() - 86400,)),
-                "events_total": scalar("SELECT COUNT(*) FROM events"),
-                "events_24h": scalar("SELECT COUNT(*) FROM events WHERE ts > ?", (now() - 86400,)),
-                "creds_total": scalar("SELECT COUNT(*) FROM credentials WHERE synthetic=0"),
-                "creds_synthetic": scalar("SELECT COUNT(*) FROM credentials WHERE synthetic=1"),
-                "decoys_total": scalar("SELECT COUNT(*) FROM decoys"),
-                "triggers_total": scalar("SELECT COUNT(*) FROM decoy_triggers"),
-                "uploads_total": scalar("SELECT COUNT(*) FROM uploads"),
-                "findings_total": scalar("SELECT COUNT(*) FROM findings"),
-                "commands_total": scalar("SELECT COUNT(*) FROM commands"),
-                "top_ports": [dict(r) for r in c.execute(
-                    "SELECT dest_port, COUNT(*) n, COUNT(DISTINCT source_ip) srcs FROM sessions GROUP BY dest_port ORDER BY n DESC LIMIT 10")],
-                "top_sources": [dict(r) for r in c.execute(
-                    "SELECT source_ip, COUNT(*) n, COUNT(DISTINCT dest_port) ports FROM sessions GROUP BY source_ip ORDER BY n DESC LIMIT 10")],
-                "by_type": [dict(r) for r in c.execute(
-                    "SELECT event_type, COUNT(*) n FROM events GROUP BY event_type ORDER BY n DESC LIMIT 14")],
-                "recent": [dict(r) for r in c.execute(
-                    "SELECT event_id,ts,source_ip,dest_port,service_id,event_type,persona_id,session_id,substr(data,1,1800) AS data FROM events ORDER BY ts DESC LIMIT 20")],
-            }
-            return out
-        finally:
-            c.close()
-
-    def series(self, hours: int = 24, bucket: int = 3600) -> list[dict]:
-        since = now() - hours * 3600
-        return self.q(
-            f"SELECT CAST(ts/? AS INTEGER)*? AS bucket, COUNT(*) n FROM events WHERE ts>? GROUP BY bucket ORDER BY bucket",
-            (bucket, bucket, since))
-
-    def timeline(self, campaign_id: str, limit: int = 2000) -> list[dict]:
-        return self.q(
-            "SELECT e.* FROM events e WHERE e.campaign_id=? ORDER BY e.ts ASC LIMIT ?",
-            (campaign_id, limit))
