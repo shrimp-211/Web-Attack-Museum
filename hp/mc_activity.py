@@ -7,13 +7,18 @@ import re
 import time
 from contextlib import closing
 
-CHANNELS = {"java": "Java 版", "proxy": "Java 代理", "bedrock": "基岩版",
+from . import mc_details
+
+CHANNELS = {"msmp": "服务端管理 RPC", "classic": "Classic", "lan": "局域网公告",
+            "java": "Java 版", "proxy": "Java 代理", "bedrock": "基岩版",
             "query": "Query", "rcon": "RCON", "panel": "管理面板",
             "map": "地图与统计", "ws": "WebSocket"}
 RESULTS = {"seen": "收到", "reply": "已响应", "allowed": "模拟通过", "denied": "拒绝",
            "invalid": "格式异常", "incomplete": "未完成", "ignored": "未响应",
            "missing": "未找到", "error": "处理错误", "closed": "结束"}
 ACTIONS = {
+    "proxy_v1": "PROXY v1 头", "proxy_v2": "PROXY v2 头", "announce": "局域网公告",
+    "identify": "Classic 识别", "rpc": "管理 RPC", "discover": "方法发现",
     "handshake": "握手", "legacy": "旧版探测", "status": "服务器状态", "ping": "延迟探测",
     "direct_ping": "直接 Ping", "login": "登录开始", "frame": "数据帧", "end": "会话汇总",
     "challenge": "挑战请求", "basic": "基本查询", "full": "完整查询", "token": "挑战校验",
@@ -28,7 +33,38 @@ ACTIONS = {
     "graphs": "统计图表", "maps": "地图目录", "page": "页面访问", "api": "其他接口",
     "upgrade": "协议升级", "text": "文本帧", "pong": "Pong", "close": "关闭帧",
 }
+ACTIONS.update(mc_details.WEB_ACTIONS)
+ACTIONS.update({
+    "transfer": "服务器转移意图", "open_ping": "开放连接探测", "pong_peer": "对端离线响应",
+    "open_reply1": "对端协商响应一", "open_reply2": "对端协商响应二",
+    "incompatible": "协议不兼容通知", "ack": "确认数据报", "nack": "否认数据报",
+    "connected": "连接态数据报", "already_connected": "已连接通知",
+    "server_full": "连接已满通知", "banned": "连接拒绝通知",
+})
+END_CAUSES = {"handler_end": "处理结束", "idle_timeout": "空闲超时", "udp_idle": "UDP 空闲",
+              "shutdown": "服务关闭", "cancelled": "任务取消", "error": "处理出错", "closed": "连接结束"}
 FIELDS = {
+    "motd_bytes": "公告字节", "cpe": "Classic 扩展标记",
+    "engine": "模拟服务端", "instance_state": "模拟实例状态", "instance_found": "实例匹配",
+    "step": "会话序号", "previous": "上一动作", "gap_ms": "间隔 ms", "streak": "连续同类次数",
+    "prior_seen": "已见前置步骤", "prior_ms": "距前置步骤 ms",
+    "observations": "活动条数", "action_count": "动作种类", "repeats": "相邻同类次数",
+    "last_action": "最后动作", "active_ms": "首末活动跨度 ms", "max_gap_ms": "最长间隔 ms",
+    "invalid_count": "异常条数", "denied_count": "拒绝条数", "reply_count": "响应条数",
+    "measured_in": "已计请求字节", "measured_out": "已计响应字节", "end_cause": "结束原因",
+    "file_kind": "文件类别", "file_count": "目标项数", "power": "电源动作", "dimension": "维度",
+    "close_code": "关闭码", "close_reason_bytes": "关闭说明字节", "arg_count": "参数数量",
+    "chunked": "分块传输", "body_truncated": "正文限长截断", "path_encoded": "路径含转义",
+    "intent_name": "握手意图", "version_relation": "协议号比较", "legacy_type": "旧版格式",
+    "host_labels": "主机名段数", "trailing_dot": "末尾点号", "host_utf8": "地址编码有效",
+    "name_utf8": "名称编码有效", "name_bytes": "名称字节", "name_ascii": "名称为 ASCII",
+    "login_tail": "登录附加字段", "status_wait_ms": "等待状态请求 ms", "login_wait_ms": "等待登录包 ms",
+    "phase": "处理阶段", "query_type": "查询类型", "query_form": "查询格式",
+    "padding_ok": "填充有效", "mtu_offered": "模拟端提供 MTU", "address_family": "地址族",
+    "padded_bytes": "附加填充字节", "reply_id": "响应包 ID", "packet_family": "数据包类别",
+    "command_index": "命令序号", "namespaced": "含命名空间", "leading_slash": "带前导斜线",
+    "has_selector": "包含目标选择器", "known_command": "模拟器已识别", "response_empty": "空回复",
+    "re_auth": "重复认证", "auth_changed": "认证状态改变", "max_denied_run": "最长连续认证拒绝",
     "version": "协议号", "server_version": "模拟协议号", "same_version": "版本一致",
     "port": "声明端口", "port_match": "端口相符", "intent": "请求状态",
     "host_bytes": "地址字节", "host_kind": "地址类型", "extra_parts": "扩展段数",
@@ -46,12 +82,25 @@ FIELDS = {
 APPS = ("pterodactyl", "pelican", "pterodactyl-wings", "crafty", "mcsmanager", "multicraft",
         "amp", "mineos", "dynmap", "bluemap", "plan")
 ENUMS = {
+    "engine": ("paper", "forge"), "instance_state": ("running", "starting", "stopped"),
+    "previous": ACTIONS, "last_action": ACTIONS, "end_cause": (*END_CAUSES.values(), "其他"),
+    "file_kind": mc_details.FILE_KINDS, "power": tuple(mc_details.POWER.values()),
+    "dimension": mc_details.DIMENSIONS, "intent_name": ("状态查询", "登录", "转移", "未知"),
+    "version_relation": ("相同", "更低", "更高", "负值"),
+    "legacy_type": ("短请求", "扩展请求", "带频道标记", "其他"),
+    "login_tail": ("无", "不足 16 字节", "恰好 16 字节", "多于 16 字节"),
+    "phase": ("握手", "状态", "登录", "延迟探测", "帧头", "长度", "掩码", "载荷"),
+    "query_form": ("基本", "完整", "挑战", "其他"),
+    "address_family": ("IPv4", "IPv6", "其他"),
+    "packet_family": ("探测", "协商", "连接态", "通知", "游戏", "其他"),
     "channel": CHANNELS, "action": ACTIONS, "result": RESULTS, "app": APPS,
     "body_format": ("JSON", "表单", "多段表单", "文本", "其他"),
     "method": ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "OTHER"),
     "host_kind": ("IPv4", "IPv6", "域名或主机名", "空", "非标准"),
     "forge": ("FML", "FML2", "FML3", "无"),
     "category": ("玩家查询", "服务信息", "插件查询", "权限管理", "玩家管理", "服务控制",
+                 "存档管理", "计分板", "实体管理", "方块操作", "物品管理", "传送", "游戏模式",
+                 "数据包", "性能诊断", "进度", "队伍", "边界管理", "经验与效果",
                  "世界设置", "消息", "帮助", "其他"),
     "reason": ("长度错误", "包体不全", "包头不全", "无效握手", "未知状态", "未收到后续包",
                "非预期包", "白名单", "魔数错误", "校验失败", "连接中断", "无效名称",
@@ -73,9 +122,96 @@ def clean(data):
     return result
 
 
+class Trace:
+    """One bounded accumulator per session. Never keeps payloads or identities."""
+
+    def __init__(self):
+        self.first = self.last = None
+        self.count = self.repeats = self.streak = 0
+        self.invalid = self.denied = self.replies = 0
+        self.requests = self.responses = self.max_gap = 0
+        self.previous = self.channel = self.app = None
+        self.actions = set()
+        self.steps = {}
+
+    def observe(self, data):
+        now = time.monotonic()
+        if self.first is None:
+            self.first = now
+        channel, action, result = data["channel"], data["action"], data["result"]
+        if self.previous:
+            gap = max(0, int((now-self.last)*1000))
+            data.update(previous=self.previous, gap_ms=gap)
+            self.max_gap = max(self.max_gap, gap)
+        if self.previous == action and self.channel == channel and self.app == data.get("app"):
+            self.streak += 1
+            self.repeats += 1
+            data["streak"] = self.streak
+        else:
+            self.streak = 1
+        # Relate only steps observed in this UDP session. No cookie or client ID
+        # is retained. This is an observation, not proof of protocol validity.
+        precursor = {"basic": "challenge", "full": "challenge", "token": "challenge",
+                     "open2": "open1", "game": "open2"}.get(action)
+        if precursor:
+            data["prior_seen"] = precursor in self.steps
+            if precursor in self.steps:
+                data["prior_ms"] = max(0, int((now-self.steps[precursor])*1000))
+        if result == "reply" and action in ("challenge", "open1", "open2"):
+            self.steps[action] = now
+            if action == "open1":
+                self.steps.pop("open2", None)
+        self.count += 1
+        data["step"] = self.count
+        self.previous, self.channel, self.app = action, channel, data.get("app")
+        self.actions.add(action)
+        self.invalid += result in ("invalid", "incomplete", "error")
+        self.denied += result == "denied"
+        self.replies += result == "reply"
+        self.requests += data.get("request_bytes", 0)
+        self.responses += data.get("response_bytes", 0)
+        self.last = now
+
+    def summary(self):
+        return dict(observations=self.count, action_count=len(self.actions),
+                    repeats=self.repeats, last_action=self.previous, app=self.app,
+                    active_ms=max(0, int((self.last-self.first)*1000)) if self.count else 0,
+                    max_gap_ms=self.max_gap,
+                    invalid_count=self.invalid, denied_count=self.denied, reply_count=self.replies,
+                    measured_in=self.requests, measured_out=self.responses)
+
+
+def finish(session, reason="handler_end", **fields):
+    """Used by both explicit protocol endings and the session expiry path."""
+    trace = getattr(session, "_mc_trace", None)
+    if not trace or getattr(session, "_mc_ended", False):
+        return
+    session._mc_ended = True
+    data = trace.summary()
+    data.update(fields)
+    data.update(channel=trace.channel, action="end", result="closed",
+                end_cause=END_CAUSES.get(reason, "其他"))
+    session.emit("MC_ACTIVITY", clean(data))
+
+
 def record(ctx, channel, action, result="seen", **fields):
+    session = ctx.session
+    if getattr(session, "_mc_ended", False) or getattr(session, "closed", False):
+        return
+    if action == "end":
+        if not getattr(session, "_mc_trace", None):
+            session._mc_trace = Trace()
+            session._mc_trace.channel = channel
+        finish(session, **fields)
+        return
     data = clean(dict(channel=channel, action=action, result=result, **fields))
-    ctx.session.emit("MC_ACTIVITY", data)
+    if not {"channel", "action", "result"} <= data.keys():
+        return
+    trace = getattr(session, "_mc_trace", None)
+    if trace is None:
+        session._mc_trace = trace = Trace()
+    trace.observe(data)
+    session.emit("MC_ACTIVITY", data)
 
 
 def elapsed(start):
@@ -99,9 +235,20 @@ def command_category(command):
     word = command.strip().lower().lstrip("/").split(None, 1)
     name = word[0].rsplit(":", 1)[-1] if word else ""
     for group, names in (
+        ("存档管理", ("save-all", "save-on", "save-off")),
+        ("计分板", ("scoreboard", "trigger")), ("队伍", ("team", "teammsg", "tm")),
+        ("实体管理", ("summon", "kill", "ride", "attribute")),
+        ("方块操作", ("setblock", "fill", "clone", "fillbiome", "place")),
+        ("物品管理", ("item", "give", "clear", "loot", "enchant")),
+        ("传送", ("teleport", "tp", "spreadplayers", "spawnpoint", "setworldspawn")),
+        ("游戏模式", ("gamemode", "defaultgamemode", "spectate")),
+        ("数据包", ("datapack", "function", "schedule")),
+        ("性能诊断", ("debug", "spark", "perf", "timings", "tick", "mspt")),
+        ("进度", ("advancement", "recipe")), ("边界管理", ("worldborder", "forceload")),
+        ("经验与效果", ("experience", "xp", "effect", "particle")),
         ("玩家查询", ("players", "list", "banlist")), ("服务信息", ("version", "tps", "status")),
         ("插件查询", ("plugins", "pl")), ("权限管理", ("op", "deop", "whitelist")),
-        ("玩家管理", ("kick", "ban", "pardon", "tp", "give")), ("服务控制", ("stop", "save-all", "reload")),
+        ("玩家管理", ("kick", "ban", "pardon", "ban-ip", "pardon-ip")), ("服务控制", ("stop", "restart", "reload")),
         ("世界设置", ("weather", "gamerule", "difficulty", "time", "seed")),
         ("消息", ("say", "tell", "msg")), ("帮助", ("help", "?")),
     ):
@@ -150,7 +297,12 @@ def web_start(ctx, app, req):
     content = req["headers"].get("content-type", "").partition(";")[0].strip().lower()
     body_format = {"application/json": "JSON", "application/x-www-form-urlencoded": "表单",
                    "multipart/form-data": "多段表单", "text/plain": "文本"}.get(content, "其他")
-    ctx.mc_request = (time.monotonic(), web_action(req["path"]), {
+    action, details = mc_details.web_details(app, req, web_action(req["path"]))
+    ctx.mc_request = (time.monotonic(), action, {
+        **details,
+        "chunked": req["headers"].get("transfer-encoding", "").lower() == "chunked",
+        "body_truncated": bool(req.get("body_truncated")),
+        "path_encoded": "%" in req.get("raw_target", "").partition("?")[0],
         "body_format": body_format if req["body"] else None,
         "depth": sum(bool(part) for part in req["path"].split("/")),
         "app": app, "tls": bool(ctx.tls), "method": method if method in ENUMS["method"] else "OTHER",
@@ -176,6 +328,36 @@ def web_finish(ctx, status, size):
            response_bytes=size, handler_ms=elapsed(start))
 
 
+# Fixed SQL fragments only. An absent field on an older event never counts as false.
+FOCUS = {
+    "summary": ("会话汇总", "json_extract(data,'$.action')='end'"),
+    "anomaly": ("异常与未完成", "json_extract(data,'$.result') IN ('invalid','incomplete','error')"),
+    "unresolved": ("实例未匹配", "json_extract(data,'$.instance_found')=0"),
+    "repeat": ("连续同类动作", "json_extract(data,'$.streak')>=2"),
+    "prior": ("未见前置步骤", "json_extract(data,'$.prior_seen')=0"),
+    "mismatch": ("协议号或端口不符", "(json_extract(data,'$.same_version')=0 OR json_extract(data,'$.port_match')=0)"),
+    "reauth": ("重复认证", "json_extract(data,'$.re_auth')=1"),
+    "control": ("控制台与电源请求", """json_extract(data,'$.action') IN
+               ('console','command','power','ws_command','ws_power','server_start','server_stop',
+                'server_restart','server_kill','reinstall')"""),
+    "file": ("文件与备份请求", """json_extract(data,'$.action') IN
+            ('files','read_file','download_file','upload_file','delete_file','rename_file',
+             'copy_file','mkdir','compress','extract','chmod','pull_file','directory','write',
+             'backups','backup_create','backup_delete','backup_restore','backup_download','backup_lock')"""),
+}
+FILTERS = ("channel", "action", "result", "app", "category", "reason", "method", "file_kind",
+           "power", "dimension", "intent_name", "forge", "end_cause", "packet_family", "phase", "engine")
+
+
+def filter_labels():
+    labels = {"fields": FIELDS, "focus": {k: v[0] for k, v in FOCUS.items()}}
+    for key in FILTERS:
+        options = ENUMS[key]
+        labels[key] = options if isinstance(options, dict) else {v: v for v in options}
+    labels["engine"] = {"paper": "Paper", "forge": "Forge"}
+    return labels
+
+
 def activity(reader, query):
     """A bounded, stable read of the MC-only event index. No raw event output."""
     def arg(name):
@@ -190,7 +372,12 @@ def activity(reader, query):
         raise ValueError("until")
     where = ["event_type='MC_ACTIVITY'", "ts>=?", "ts<=?", "json_valid(data)"]
     values = [end/1000-hours*3600, end/1000]
-    for key in ("channel", "action", "result", "app", "category"):
+    focus = arg("focus")
+    if focus:
+        if focus not in FOCUS:
+            raise ValueError("focus")
+        where.append(FOCUS[focus][1])
+    for key in FILTERS:
         value = arg(key)
         if value:
             if value not in ENUMS[key]:
@@ -205,10 +392,12 @@ def activity(reader, query):
             raise ValueError("session")
         where.append("session_id=?")
         values.append(arg("session"))
-    for key, column, upper in (("port", "dest_port", 65535), ("version", "json_extract(data,'$.version')", 2**32-1)):
+    for key, column, lower, upper in (("port", "dest_port", 1, 65535),
+                                      ("version", "json_extract(data,'$.version')", 0, 2**32-1),
+                                      ("status", "json_extract(data,'$.status')", 100, 599)):
         if arg(key):
             n = int(arg(key))
-            if not (1 if key == "port" else 0) <= n <= upper:
+            if not lower <= n <= upper:
                 raise ValueError(key)
             where.append(column+"=?")
             values.append(n)
@@ -239,6 +428,4 @@ def activity(reader, query):
         items.append(item)
     return {"items": items, "summary": summary, "until": end,
             "next": str(items[-1]["cursor"]) if len(rows)>take else None,
-            "labels": {"channel": CHANNELS, "action": ACTIONS, "result": RESULTS,
-                       "fields": FIELDS, "app": {app: app for app in APPS},
-                       "category": {c: c for c in ENUMS["category"]}}}
+            "labels": filter_labels()}

@@ -132,6 +132,14 @@ a{color:var(--blue);text-decoration:none}
 #mc-feed button:hover{text-decoration:underline}
 #mc-feed .mc-pair{display:inline-block;margin-right:15px}
 #mc-pager{justify-content:center;align-items:center}
+#mc-form details{flex-basis:100%}
+#mc-form summary,#mc-feed summary{cursor:pointer;color:var(--blue);width:fit-content;font-size:12px}
+#mc-extra{display:grid;grid-template-columns:repeat(auto-fit,minmax(154px,1fr));gap:8px;margin-top:10px}
+#mc-extra select,#mc-form #mc-extra input{width:100%;min-width:0}
+#mc-feed .mc-notice,#mc-feed .mc-notice .muted{color:var(--yellow)}
+#mc-feed details{margin-top:4px}
+#mc-form select:has(option:checked:not([value=""])){border-color:var(--blue)}
+@media(max-width:560px){#mc-extra{grid-template-columns:repeat(2,minmax(0,1fr))}}
 #mc-pager button:disabled{cursor:default;opacity:.45}
 @media(max-width:850px){#mc-feed article{grid-template-columns:1fr 1fr}#mc-feed article>div:last-child{grid-column:1/-1}}
 @media(max-width:560px){#mc-form>*{flex:1 1 44%}#mc-feed article{grid-template-columns:1fr}#mc-feed article>div:first-child{display:flex;flex-wrap:wrap;gap:0 12px}}
@@ -192,6 +200,7 @@ a{color:var(--blue);text-decoration:none}
         <option value="1">最近 1 小时</option><option value="24" selected>最近 24 小时</option>
         <option value="168">最近 7 天</option><option value="720">最近 30 天</option>
       </select>
+      <select name="focus" aria-label="快捷筛选"><option value="">全部活动</option></select>
       <select name="channel" aria-label="通道"><option value="">全部通道</option></select>
       <select name="app" aria-label="应用"><option value="">全部应用</option></select>
       <select name="action" aria-label="动作"><option value="">全部动作</option></select>
@@ -201,6 +210,23 @@ a{color:var(--blue);text-decoration:none}
       <input name="port" aria-label="目标端口" placeholder="目标端口" type="number" min="1" max="65535">
       <input name="version" aria-label="协议号" placeholder="协议号" type="number" min="0" max="4294967295">
       <input name="session" aria-label="会话 ID" placeholder="会话 ID" maxlength="24">
+      <details id="mc-more">
+        <summary>更多筛选<span id="mc-extra-count"></span></summary>
+        <div id="mc-extra">
+          <select name="engine" aria-label="模拟服务端"><option value="">模拟服务端</option></select>
+          <select name="intent_name" aria-label="握手意图"><option value="">握手意图</option></select>
+          <select name="forge" aria-label="模组标记"><option value="">模组标记</option></select>
+          <select name="packet_family" aria-label="基岩版包类别"><option value="">基岩版包类别</option></select>
+          <select name="dimension" aria-label="地图维度"><option value="">地图维度</option></select>
+          <select name="file_kind" aria-label="文件类别"><option value="">文件类别</option></select>
+          <select name="power" aria-label="电源动作"><option value="">电源动作</option></select>
+          <select name="method" aria-label="HTTP 方法"><option value="">HTTP 方法</option></select>
+          <input type="number" name="status" placeholder="HTTP 响应码" aria-label="HTTP 响应码" min="100" max="599">
+          <select name="phase" aria-label="处理阶段"><option value="">处理阶段</option></select>
+          <select name="reason" aria-label="结果原因"><option value="">结果原因</option></select>
+          <select name="end_cause" aria-label="结束原因"><option value="">结束原因</option></select>
+        </div>
+      </details>
       <button class="btn primary" type="submit">查询 / 刷新</button>
       <button type="button" id="mc-reset">重置</button>
     </form>
@@ -228,7 +254,14 @@ a{color:var(--blue);text-decoration:none}
       <h2>统一事件</h2>
       <div class="filters">
         <input id="ev-ip" placeholder="来源 IP">
+        <input id="ev-service" aria-label="服务" placeholder="服务名">
+        <input id="ev-port" aria-label="目标端口" placeholder="端口" type="number" min="1" max="65535">
+        <input id="ev-phase" aria-label="阶段" placeholder="阶段">
+        <select id="ev-protocol" aria-label="协议"><option value="">全部协议</option><option>tcp</option><option>udp</option></select>
+        <select id="ev-origin" aria-label="来源"><option value="">全部来源</option><option>SIMULATED</option><option>REAL</option><option>INFERRED</option></select>
         <select id="ev-type"><option value="">全部类型</option>
+          <option>MC_ACTIVITY</option><option>HTTP_RESULT</option><option>ACCESS</option><option>IMPACT</option>
+          <option>EXFILTRATION</option><option>DOWNLOAD</option><option>NETWORK</option><option>RECON</option>
           <option>CONNECT</option><option>PROBE</option><option>AUTH</option><option>FILE</option>
           <option>EXEC</option><option>DECEPTION</option><option>UPLOAD</option><option>EXIT</option><option>ERROR</option>
         </select>
@@ -534,22 +567,35 @@ function drawChart(series){
 const mcForm = $('#mc-form');
 let mcPage = {cursors:[''], next:null}, mcLoad = 0;
 function mcRow(item, labels){
-  const {action, channel, result, ...details} = item.data;
+  const {action, channel, result, step, previous, gap_ms, streak, ...details} = item.data;
   const color = ['invalid','error','denied'].includes(result) ? 'red' :
     result==='incomplete' ? 'yellow' : ['reply','allowed'].includes(result) ? 'green' : '';
-  const fields = Object.entries(details).map(([k,v])=>{
-    const text = typeof v==='boolean' ? (v?'是':'否') : v;
-    return `<span class="mc-pair"><span class="muted">${esc(labels.fields[k])}</span> ${esc(text)}</span>`;
-  }).join('');
+  const priority = ['reason','app','method','status','file_kind','power','dimension','phase',
+                    'intent_name','engine','instance_found','category','version','prior_seen','last_action','observations','active_ms'];
+  const states = {running:'运行中',starting:'启动中',stopped:'已停止'};
+  if(details.instance_state) details.instance_state=states[details.instance_state];
+  if(details.engine) details.engine=labels.engine[details.engine];
+  const entries = Object.entries(details);
+  const fields = entries.sort(([a],[b])=>Number(priority.includes(b))-Number(priority.includes(a))).map(([k,v])=>{
+    const text = k==='last_action' ? labels.action[v] : typeof v==='boolean' ? (v?'是':'否') : v;
+    const warn = ['prior_seen','same_version','port_match','magic_ok','padding_ok','instance_found'].includes(k) && v===false;
+    return `<span class="mc-pair${warn?' mc-notice':''}"><span class="muted">${esc(labels.fields[k])}</span> ${esc(text)}</span>`;
+  });
+  const extra = fields.length > 6 ? `<details><summary>另有 ${fields.length-6} 项详情</summary>${fields.slice(6).join('')}</details>` : '';
+  const from = previous ? `<div class="muted small">上一步 ${esc(labels.action[previous])} · +${esc(gap_ms)} ms</div>` : '';
+  const repeated = streak ? `<span class="tag yellow">连续 ${esc(streak)} 次</span>` : '';
   return `<article>
     <div><div class="small muted">${esc(fmt(item.ts))}</div><div class="mono">${esc(item.source_ip)} → ${esc(item.dest_port)}</div>
-    <button class="mono" data-session="${esc(item.session_id)}">${esc(item.session_id)}</button></div>
+    <button type="button" class="mono" data-session="${esc(item.session_id)}">${esc(item.session_id)}</button></div>
     <div><span class="tag blue">${esc(labels.channel[channel])}</span>
-      <span class="tag ${color}">${esc(labels.result[result])}</span><div><b>${esc(labels.action[action])}</b></div></div>
-    <div class="small">${fields}</div></article>`;
+      <span class="tag ${color}">${esc(labels.result[result])}</span>${repeated}
+      <div><b>${step?'#'+esc(step)+' · ':''}${esc(labels.action[action])}</b></div>${from}</div>
+    <div class="small">${fields.slice(0,6).join('')}${extra}</div></article>`;
 }
 async function loadMinecraft(direction=0){
   const load = ++mcLoad;
+  const activeExtra = [...$('#mc-extra').querySelectorAll('select,input')].filter(el=>el.value).length;
+  $('#mc-extra-count').textContent = activeExtra ? ' · 已选 '+activeExtra+' 项' : '';
   const params = direction ? new URLSearchParams(mcPage.params) : new URLSearchParams(new FormData(mcForm));
   const cursors = direction ? [...mcPage.cursors] : [''];
   if(direction>0) cursors.push(mcPage.next);
@@ -561,10 +607,11 @@ async function loadMinecraft(direction=0){
   try {
     const d = await api('/api/minecraft?'+params);
     if(load!==mcLoad) return;
-    for(const key of ['channel','app','action','result','category']){
-      const select = mcForm.elements.namedItem(key);
+    for(const select of mcForm.querySelectorAll('select:not([name=hours])')){
       if(select.options.length===1){
-        for(const [value,label] of Object.entries(d.labels[key])) select.add(new Option(label,value));
+        const options = Object.entries(d.labels[select.name]);
+        if(select.name==='action') options.sort((a,b)=>a[1].localeCompare(b[1],'zh-CN'));
+        for(const [value,label] of options) select.add(new Option(label,value));
       }
     }
     const stats = [['n','活动记录','blue'],['sessions','会话',''],['sources','来源 IP','purple'],
@@ -580,11 +627,16 @@ async function loadMinecraft(direction=0){
   } catch(e) {
     if(load!==mcLoad) return;
     $('#mc-cards').replaceChildren();
-    $('#mc-feed').textContent = e.message==='HTTP 400' ? '请检查 IP、端口、协议号或会话 ID。' : '查询未完成，请缩短时间范围或稍后重试。';
+    $('#mc-feed').textContent = e.message==='HTTP 400' ? '请检查筛选条件、响应码或会话 ID。' : '查询未完成，请缩短时间范围或稍后重试。';
     $('#mc-status').textContent='查询失败';
   }
 }
 mcForm.onsubmit=e=>{e.preventDefault(); loadMinecraft();};
+mcForm.elements.namedItem('focus').onchange=()=>mcForm.requestSubmit();
+mcForm.oninput=()=>{
+  $('#mc-prev').disabled = $('#mc-next').disabled = true;
+  $('#mc-status').textContent='筛选条件已修改，请查询';
+};
 $('#mc-reset').onclick=()=>{mcForm.reset(); loadMinecraft();};
 $('#mc-next').onclick=()=>loadMinecraft(1);
 $('#mc-prev').onclick=()=>loadMinecraft(-1);
@@ -610,32 +662,75 @@ async function loadSessions(){
       <td class="mono small">${esc(s.session_id)}</td></tr>`).join('') + '</table>' || '<div class="empty">无会话</div>';
 }
 
-async function openSession(id){
-  const d = await api('/api/session?id='+encodeURIComponent(id));
-  const s = d.session;
-  $('#modalbody').innerHTML = `<h2>会话 ${esc(s.session_id)}</h2>
-    <div class="small">${kv({source:s.source_ip, port:s.dest_port, service:s.service_id, persona:s.persona_id,
-      campaign:s.campaign_id, status:s.status, client:s.client_fp, started:fmt(s.started), ended:fmt(s.ended)})}</div>
-    <h2 style="margin-top:16px">事件时间线</h2><div class="list" style="max-height:60vh">${d.events.map(e=>`
-      <div style="padding:6px 0;border-bottom:1px solid #21262d">
-        <span class="mono muted">${fmt(e.ts)}</span>
-        <span class="tag ${e.event_type==='DECEPTION'?'red':''}">${esc(e.event_type)}</span>
-        <span class="tag">${esc(e.service_id)}</span>
-        <div class="small mono" style="margin-top:3px">${esc(e.data)}</div>
-      </div>`).join('') || '<div class="empty">无事件</div>'}</div>`;
+function objOf(v){
+  try{const o=JSON.parse(v);return o && typeof o==='object'?o:{};}catch{return {};}
+}
+const evValues = {success:'成功',failed:'失败',error:'错误',reply:'响应',invalid:'格式异常',denied:'拒绝',
+  ignored:'未响应',seen:'收到',allowed:'模拟通过',closed:'结束',incomplete:'未完成',missing:'未找到'};
+function eventDetail(e){
+  const x=objOf(e.context_json);
+  const labels=[x.group||e.event_type,evValues[x.outcome],x.method,x.status,x.tls?'TLS':null,
+    x.direction==='client'?'客户端':x.direction==='server'?'服务端':null,
+    x.elapsed_ms!=null?'起始 +'+x.elapsed_ms+' ms':null,x.gap_ms!=null?'间隔 '+x.gap_ms+' ms':null,
+    x.in_delta?'收 '+x.in_delta+' B':null,x.out_delta?'发 '+x.out_delta+' B':null,
+    x.handler_ms!=null?'处理 '+x.handler_ms+' ms':null];
+  const meta={事件:e.event_id,上一事件:x.previous_id,关联事件:e.parent_event_id,来源:e.origin,
+    阶段:e.phase,置信度:e.confidence,哈希:e.evidence_hash,记录字段数:x.fields};
+  return `<div>${labels.filter(Boolean).map(v=>`<span class="tag">${esc(v)}</span>`).join('')}</div>
+    <details><summary>记录详情${e.truncated?'（只显示开头）':''}</summary>
+    <div class="small mono">${kv(Object.fromEntries(Object.entries(meta).filter(([,v])=>v!=null)))}</div>
+    <pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(e.data)}</pre></details>`;
+}
+let sessionView=0;
+async function openSession(id,after=0){
+  const view=++sessionView;
+  const d=await api('/api/session?id='+encodeURIComponent(id)+'&after='+encodeURIComponent(after));
+  if(view!==sessionView) return;
+  const s=d.session;
+  if(!s){ $('#modalbody').textContent='未找到会话'; $('#modal').classList.add('open'); return; }
+  const a=objOf(s.meta).activity||{};
+  const labels={来源:s.source_ip,源端口:s.source_port,目标端口:s.dest_port,协议:s.protocol,服务:s.service_id,
+    环境:s.persona_id,关联组:s.campaign_id,状态:s.status,客户端:s.client_fp,开始:fmt(s.started),结束:fmt(s.ended),
+    接收字节:s.bytes_in,发送字节:s.bytes_out,认证通过:s.auth_ok,认证失败:s.auth_fail,命令:s.cmd_count,
+    '持续 ms':a.duration_ms,'首收 ms':a.first_in_ms,'首发 ms':a.first_out_ms,'最长间隔 ms':a.max_gap_ms,
+    读取次数:a.reads,写出次数:a.writes,结束原因:a.end_reason};
+  const counts=Object.entries(a.outcomes||{}).map(([k,v])=>[evValues[k]||k,v]);
+  $('#modalbody').innerHTML=`<h2>会话 ${esc(s.session_id)}</h2>
+    <div class="small">${kv(Object.fromEntries(Object.entries(labels).filter(([,v])=>v!=null && v!=='')))}</div>
+    <div style="margin:8px 0">${kv(a.groups||{})} ${kv(Object.fromEntries(counts))}</div>
+    <h2>事件时间线</h2><div class="list" style="max-height:55vh;overflow-wrap:anywhere">${d.events.map(e=>`
+      <div style="padding:8px 0;border-bottom:1px solid #21262d">
+        <span class="mono muted">#${esc(e.seq)} · ${esc(fmt(e.ts))}</span>
+        <span class="tag">${esc(e.event_type)}</span><span class="tag">${esc(e.service_id)}</span>
+        ${eventDetail(e)}
+      </div>`).join('') || '<div class="empty">无事件</div>'}</div>
+    ${after?'<button class="btn" id="evt-first">回到开头</button>':''}
+    ${d.next?'<button class="btn" id="evt-more">下一页</button>':''}`;
+  if(after) $('#evt-first').onclick=()=>openSession(id);
+  if(d.next) $('#evt-more').onclick=()=>openSession(id,d.next);
   $('#modal').classList.add('open');
 }
-function closeModal(){ $('#modal').classList.remove('open'); }
+function closeModal(){ ++sessionView; $('#modal').classList.remove('open'); }
 
 async function loadEvents(){
-  const ip = $('#ev-ip').value.trim(), type = $('#ev-type').value;
-  const d = await api('/api/events?limit=400&ip='+encodeURIComponent(ip)+'&type='+encodeURIComponent(type));
-  $('#events').innerHTML = `<table><tr><th>时间</th><th>来源</th><th>端口</th><th>服务</th><th>类型</th><th>Session</th><th>数据</th></tr>` +
-    d.events.map(e=>`<tr><td class="mono">${fmt(e.ts)}</td><td class="mono">${esc(e.source_ip)}</td><td>${e.dest_port}</td>
-      <td>${esc(e.service_id)}</td><td><span class="tag">${esc(e.event_type)}</span></td>
-      <td class="mono small">${esc((e.session_id||'').slice(0,12))}</td>
-      <td class="small mono">${esc((e.data||'').slice(0,400))}</td></tr>`).join('') + '</table>';
+  const params=new URLSearchParams({limit:400});
+  for(const key of ['ip','type','service','origin','protocol','port','phase']){
+    const v=$('#ev-'+key).value.trim();
+    if(v) params.set(key,v);
+  }
+  try{
+    const d=await api('/api/events?'+params);
+    $('#events').innerHTML=`<table><tr><th>时间</th><th>来源</th><th>端口</th><th>服务</th><th>类型</th><th>会话</th><th>活动</th></tr>` +
+      d.events.map(e=>`<tr><td class="mono">${esc(fmt(e.ts))}</td><td class="mono">${esc(e.source_ip)}</td><td>${esc(e.dest_port)} / ${esc(e.protocol)}</td>
+        <td>${esc(e.service_id)}</td><td><span class="tag">${esc(e.event_type)}</span><br>${esc(e.origin)} · ${esc(e.phase)}</td>
+        <td>${e.session_id?`<button class="btn" data-sid="${esc(e.session_id)}">${esc(e.session_id.slice(0,12))}</button>`:'—'}</td>
+        <td class="small">${eventDetail(e)}</td></tr>`).join('') + '</table>';
+  }catch{ $('#events').textContent='查询未完成，请检查筛选条件。'; }
 }
+$('#events').onclick=e=>{
+  const b=e.target.closest('button[data-sid]');
+  if(b) openSession(b.dataset.sid);
+};
 
 async function loadCreds(){
   const d = await api('/api/credentials?limit=300');
@@ -1323,6 +1418,11 @@ class WebConsole:
 def make_handler(core, token):
     reader = core.reader
 
+    event_preview = """SELECT rowid AS cursor,event_id,ts,ts_iso,session_id,campaign_id,
+        source_ip,source_port,dest_port,protocol,service_id,persona_id,event_type,phase,origin,
+        confidence,seq,parent_event_id,evidence_hash,context_json,substr(data,1,4096) AS data,
+        length(data)>4096 AS truncated FROM events"""
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "hp-console/1.0"
         protocol_version = "HTTP/1.1"
@@ -1444,8 +1544,14 @@ def make_handler(core, token):
             elif path == "/api/session":
                 sid = q.get("id", [""])[0]
                 s = reader.one("SELECT * FROM sessions WHERE session_id=?", (sid,))
-                ev = reader.q("SELECT * FROM events WHERE session_id=? ORDER BY ts LIMIT 5000", (sid,))
-                self._json(200, {"session": s, "events": ev})
+                after = q.get("after", ["0"])[0]
+                if not after.isascii() or not after.isdigit() or len(after) > 18:
+                    self._json(400, {"error": "invalid cursor"})
+                    return
+                ev = reader.q(event_preview+" WHERE session_id=? AND rowid>? ORDER BY rowid LIMIT 251",
+                              (sid, int(after)))
+                self._json(200, {"session": s, "events": ev[:250],
+                                 "next": str(ev[249]["cursor"]) if len(ev)>250 else None})
             elif path == "/api/minecraft":
                 from .mc_activity import activity
                 try:
@@ -1460,7 +1566,7 @@ def make_handler(core, token):
                 limit = min(int(q.get("limit", ["200"])[0]), 2000)
                 ip = q.get("ip", [""])[0]
                 etype = q.get("type", [""])[0]
-                sql = "SELECT * FROM events WHERE 1=1"
+                sql = event_preview+" WHERE 1=1"
                 args: list = []
                 if ip:
                     sql += " AND source_ip=?"
@@ -1468,7 +1574,12 @@ def make_handler(core, token):
                 if etype:
                     sql += " AND event_type=?"
                     args.append(etype)
-                sql += " ORDER BY ts DESC LIMIT ?"
+                for key, column in (("origin","origin"), ("protocol","protocol"), ("phase","phase"),
+                                    ("port","dest_port"), ("service","service_id")):
+                    if q.get(key):
+                        sql += f" AND {column}=?"
+                        args.append(q[key][0])
+                sql += " ORDER BY ts DESC,rowid DESC LIMIT ?"
                 args.append(limit)
                 self._json(200, {"events": reader.q(sql, tuple(args))})
             elif path == "/api/credentials":

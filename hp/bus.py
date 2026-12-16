@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 
+from .event_context import describe
 from .util import canonical, sha256_hex, now
 
 SCHEMA = """
@@ -59,7 +60,8 @@ CREATE TABLE IF NOT EXISTS events (
     seq INTEGER,
     parent_event_id TEXT,
     data TEXT,
-    evidence_hash TEXT
+    evidence_hash TEXT,
+    context_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id);
@@ -252,6 +254,8 @@ class EventBus:
         self.events_dir.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=30)
         self._db.executescript(SCHEMA)
+        if "context_json" not in {row[1] for row in self._db.execute("PRAGMA table_info(events)")}:
+            self._db.execute("ALTER TABLE events ADD COLUMN context_json TEXT")
         # sessions left "active" by a previous crash/restart are stale
         self._db.execute("UPDATE sessions SET status='closed', ended=COALESCE(ended, ?) "
                          "WHERE status='active'", (now(),))
@@ -319,6 +323,8 @@ class EventBus:
         self.dropped += 1
 
     def emit(self, event: dict) -> str:
+        if "context" not in event:
+            event = {**event, "context": describe(event)}
         self.submit({"kind": "event", "event": event})
         return event["event_id"]
 
@@ -433,6 +439,7 @@ class EventBus:
                     evt.get("origin"), evt.get("confidence"), evt.get("seq"),
                     evt.get("parent_event_id"),
                     json.dumps(evt.get("data", {}), ensure_ascii=False), digest,
+                    json.dumps(evt.get("context", {}), ensure_ascii=False, separators=(",", ":")),
                 ))
                 self.written += 1
             elif kind == "session":
@@ -442,7 +449,8 @@ class EventBus:
                     cmd_count,bytes_in,bytes_out,client_fp,meta)
                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(session_id) DO UPDATE SET ended=excluded.ended,status=excluded.status,
-                    event_count=excluded.event_count,auth_ok=excluded.auth_ok,auth_fail=excluded.auth_fail,
+                    service_id=excluded.service_id, event_count=excluded.event_count,
+                    auth_ok=excluded.auth_ok,auth_fail=excluded.auth_fail,
                     cmd_count=excluded.cmd_count,bytes_in=excluded.bytes_in,bytes_out=excluded.bytes_out,
                     client_fp=excluded.client_fp,meta=excluded.meta""",
                     (r["session_id"], r.get("campaign_id"), r.get("source_ip"), r.get("source_port"),
@@ -543,7 +551,7 @@ class EventBus:
                 db.execute("INSERT INTO audit (ts,actor,action,detail) VALUES (?,?,?,?)",
                            (r["ts"], r["actor"], r["action"], r["detail"]))
         if event_rows:
-            db.executemany("INSERT OR IGNORE INTO events (event_id,ts,ts_iso,session_id,campaign_id,source_ip,source_port,dest_port,protocol,service_id,persona_id,event_type,phase,origin,confidence,seq,parent_event_id,data,evidence_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", event_rows)
+            db.executemany("INSERT OR IGNORE INTO events (event_id,ts,ts_iso,session_id,campaign_id,source_ip,source_port,dest_port,protocol,service_id,persona_id,event_type,phase,origin,confidence,seq,parent_event_id,data,evidence_hash,context_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", event_rows)
 
     def purge(self, retention_days: int | None = None):
         days = retention_days if retention_days is not None else self.retention_days

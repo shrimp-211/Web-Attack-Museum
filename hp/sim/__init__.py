@@ -44,6 +44,18 @@ extra.register(REG)
 generic.register(REG)
 mc.register(REG)
 
+from . import mc_protocols, telemetry  # noqa: E402
+
+# These receive only bounded metadata. Keep explicit backend mappings authoritative.
+METADATA_TCP = {**telemetry.TCP, 25566: (mc_protocols.classic_handler, "minecraft-classic"),
+                25585: (mc_protocols.management_handler, "minecraft-msmp")}
+METADATA_UDP = {**telemetry.UDP, 4445: (mc_protocols.lan_handler, "minecraft-lan")}
+for _port, (_fn, _service) in METADATA_TCP.items():
+    REG.register(_port, _fn, _service)
+udp.HANDLERS.update({port: fn for port, (fn, _) in METADATA_UDP.items()})
+UDP_SERVICES = {25565: "minecraft-query", 19132: "bedrock", 19133: "bedrock",
+                **{port: name for port, (_, name) in METADATA_UDP.items()}}
+
 udp.HANDLERS.update(extra.UDP_HANDLERS)
 udp.HANDLERS.update(mc.UDP_HANDLERS)
 

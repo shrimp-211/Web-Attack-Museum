@@ -41,7 +41,19 @@ META = {
     "afp": ("AFP", ["afp"], "S0", "AFP3.4 banner"),
     "xmpp": ("XMPP", ["xmpp"], "S1", "SASL PLAIN"),
     "irc": ("IRC", ["irc"], "S2", "注册/频道/PASS 捕获"),
-    "minecraft": ("Minecraft", ["minecraft"], "S1", "状态 ping / MOTD"),
+    "minecraft": ("Minecraft Java", ["minecraft"], "S1", "握手、状态、Ping、登录拒绝"),
+    "minecraft-proxy": ("Minecraft 代理", ["minecraft", "proxy-v1", "proxy-v2"], "S1", "可选代理头与 Java 握手"),
+    "minecraft-rcon": ("Minecraft RCON", ["rcon"], "S1", "模拟控制台"),
+    "bedrock": ("Minecraft 基岩版", ["raknet"], "S1", "UDP 状态与协商"),
+    "minecraft-query": ("Minecraft Query", ["query"], "S1", "挑战与状态"),
+    "minecraft-lan": ("Minecraft LAN", ["lan"], "S0", "被动公告识别"),
+    "minecraft-classic": ("Minecraft Classic", ["classic"], "S1", "首包识别与拒绝"),
+    "minecraft-msmp": ("Minecraft 管理协议", ["websocket", "json-rpc"], "S1", "只读发现与状态模拟"),
+    "gearman": ("Gearman", ["gearman"], "S1", "只读管理查询与有限回显"),
+    "beanstalkd": ("Beanstalkd", ["beanstalkd"], "S1", "只读队列统计与列表"),
+    "semtech-udp": ("Semtech UDP", ["semtech-udp"], "S1", "上行包与轮询确认"),
+    "netflow": ("NetFlow", ["netflow-v5", "netflow-v9"], "S0", "流量导出报文结构统计"),
+    "ipfix": ("IPFIX", ["ipfix"], "S0", "数据集与模板集计数"),
     "dns": ("DNS", ["dns"], "S2", "A/PTR/MX/TXT、TCP/UDP"),
     "snmp": ("SNMP", ["snmp"], "S1", "GET/GetResponse、community 捕获"),
     "ntp": ("NTP", ["ntp"], "S1", "时间应答"),
@@ -90,7 +102,7 @@ RATING_ORDER = {"S3": 3, "S2": 2, "S1": 1, "S0": 0}
 
 
 def catalog(reader) -> list[dict]:
-    from .sim import REG
+    from .sim import REG, UDP_SERVICES
     groups: dict[str, list[int]] = {}
     for port, svc in REG.tcp_service.items():
         groups.setdefault(svc or "unknown", []).append(int(port))
@@ -102,6 +114,8 @@ def catalog(reader) -> list[dict]:
                  "statsd": [8125], "collectd": [25826], "ipmi": [623],
                  "netbios-ns": [137], "netbios-dgm": [138], "llmnr": [5355],
                  "ws-discovery": [3702], "bacnet": [47808]}
+    for port, service in UDP_SERVICES.items():
+        groups.setdefault(service, []).append(port)
     for svc, ports in udp_ports.items():
         groups.setdefault(svc, []).extend(ports)
     try:

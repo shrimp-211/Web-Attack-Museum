@@ -8,6 +8,7 @@ import time
 from collections import defaultdict, deque
 from typing import TYPE_CHECKING
 
+from .event_context import SessionActivity
 from .util import campaign_id, event_id, iso, now, rand_id
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -15,6 +16,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from .persona import Persona
 
 PHASE = {
+    "MC_ACTIVITY": "interaction", "HTTP_RESULT": "interaction",
     "RECON": "recon", "PROBE": "recon", "CONNECT": "recon",
     "AUTH": "access", "ACCESS": "access", "EXEC": "execution",
     "PRIVILEGE": "privilege", "PERSISTENCE": "persistence",
@@ -47,6 +49,7 @@ class Session:
         self.bytes_in = 0
         self.bytes_out = 0
         self.client_fp = ""
+        self.activity = SessionActivity()
         self.meta: dict = {}
         self.closed = False
         self._upsert()
@@ -63,13 +66,14 @@ class Session:
             "event_count": self.event_count, "auth_ok": self.auth_ok,
             "auth_fail": self.auth_fail, "cmd_count": self.cmd_count,
             "bytes_in": self.bytes_in, "bytes_out": self.bytes_out,
-            "client_fp": self.client_fp, "meta": self.meta,
+            "client_fp": self.client_fp, "meta": {**self.meta, "activity": self.activity.snapshot()},
         })
 
     def touch(self):
         self.last_activity = now()
 
     def add_bytes(self, inb: int = 0, outb: int = 0):
+        self.activity.transfer(inb, outb)
         self.bytes_in += inb
         self.bytes_out += outb
 
@@ -92,6 +96,7 @@ class Session:
             "data": data or {},
         }
         self.touch()
+        evt["context"] = self.activity.observe(self, evt)
         return self.core.bus.emit(evt)
 
     # ---- semantic helpers ------------------------------------------------
@@ -290,7 +295,16 @@ class Session:
         if self.closed:
             return
         self.closed = True
-        self.emit("EXIT", {"reason": reason})
+        if getattr(self, "_mc_trace", None) is not None:
+            from .mc_activity import finish
+            finish(self, reason)
+        self.activity.end_reason = reason if reason in (
+            "closed", "handler_end", "error", "cancelled", "idle_timeout", "udp_idle",
+            "shutdown", "real-backend", "ssh_disconnect", "timeout", "disconnect") else "other"
+        self.emit("EXIT", {"reason": reason, "duration_ms": self.activity.age(),
+                           "bytes_in": self.bytes_in, "bytes_out": self.bytes_out,
+                           "reads": self.activity.reads, "writes": self.activity.writes,
+                           "max_gap_ms": self.activity.max_gap, "events_before_exit": self.event_count})
         self._upsert()
 
 

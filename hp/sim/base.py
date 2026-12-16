@@ -50,6 +50,7 @@ class Ctx:
             return out
         try:
             data = await asyncio.wait_for(self.reader.read(n), timeout or DEFAULT_TIMEOUT)
+            self.session.add_bytes(inb=len(data))
             self._record_stream("client", data)
             return data
         except (asyncio.TimeoutError, ConnectionError, OSError):
@@ -65,6 +66,7 @@ class Ctx:
                 break
             if not chunk:
                 break
+            self.session.add_bytes(inb=len(chunk))
             self._record_stream("client", chunk)
             self.prefix += chunk
         return self.prefix[:n]
@@ -89,7 +91,6 @@ class Ctx:
         line, _, rest = buf.partition(b"\n")
         if rest:
             self.prefix = rest + self.prefix
-        self.session.add_bytes(inb=len(line) + 1)
         return line.rstrip(b"\r")
 
     async def read_line_text(self, timeout: float | None = None) -> str:
@@ -128,6 +129,12 @@ class Ctx:
 
     async def sleep(self, seconds: float):
         await asyncio.sleep(min(seconds, 5.0))
+
+
+class MetadataCtx(Ctx):
+    """For metadata-only simulations. Prefix bytes are counted by the dispatcher."""
+    def _record_stream(self, direction, data):
+        pass
 
 
 def now_iso() -> str:
