@@ -10,6 +10,7 @@ import secrets
 import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from .. import mc_activity
 from ..persona import VFS
 from ..util import b64d, rand_id, sha256_hex, sanitize_filename
 from . import apps, v3apps, v3site
@@ -353,6 +354,7 @@ async def _send(ctx: Ctx, status: int, ctype: str, body, headers: dict | None = 
         hdrs.pop("Content-Length", None)
     if status in (101, 204) or getattr(ctx, "http_head", False):
         body = b""
+    mc_activity.web_finish(ctx, status, len(body))
     close = status != 101 and getattr(ctx, "http_close", False)
     if close:
         hdrs["Connection"] = "close"
@@ -851,6 +853,7 @@ async def http_handler(ctx: Ctx):
         # Full retention: every HTTP request is journaled verbatim before any
         # simulator branch (including auth headers, query and body bytes).
         _emit_raw_http(ctx, cur_app, req)
+        mc_activity.web_start(ctx, cur_app, req)
         # These ports must never fall through to legacy login, upload, WebSocket
         # or command handlers, even for unknown paths or unsupported methods.
         if cur_app == "harbor-notes":

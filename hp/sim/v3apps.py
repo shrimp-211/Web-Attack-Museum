@@ -6,10 +6,10 @@ the legacy personas when no v3 app matches.
 """
 from __future__ import annotations
 
+from ..mc_activity import APPS
 from . import v3ai, v3mc, v3oi, v3qq
 
-MC_APPS = {"pterodactyl", "pelican", "pterodactyl-wings", "crafty", "mcsmanager",
-           "multicraft", "amp", "mineos", "dynmap", "bluemap", "plan"}
+MC_APPS = set(APPS)
 QQ_APPS = {"onebot", "onebot12", "napcat", "llonebot", "llonebot-webui", "lagrange",
            "koishi", "nonebot", "yunzai", "astrbot"}
 AI_APPS = {"ollama", "openai", "vllm", "localai", "llamacpp", "tgi", "sglang",

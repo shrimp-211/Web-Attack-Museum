@@ -692,6 +692,7 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 async def handle_websocket(ctx, app: str, req) -> bool:
+    from .. import mc_activity
     if req["headers"].get("upgrade", "").lower() != "websocket":
         return False
     from .http import _send
@@ -733,6 +734,9 @@ async def handle_websocket(ctx, app: str, req) -> bool:
             ln = int.from_bytes(ext, "big")
         if (not masked or b1 & 0xF0 != 0x80 or opcode not in (1, 8, 9, 10)
                 or ln > 2 * 1024 * 1024 or (opcode >= 8 and ln > 125)):
+            if app in mc_activity.APPS:
+                mc_activity.record(ctx, "ws", "frame", "invalid", app=app, opcode=opcode,
+                                   masked=bool(masked), declared=ln, reason="帧格式错误")
             break
         mask = await ctx.read_exact(4, timeout=10)
         if len(mask) != 4:
@@ -741,7 +745,17 @@ async def handle_websocket(ctx, app: str, req) -> bool:
         if len(payload) != ln:
             break
         payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        payload_text = payload.decode("utf-8") if opcode == 1 else ""
+        try:
+            payload_text = payload.decode("utf-8") if opcode == 1 else ""
+        except UnicodeDecodeError:
+            if app in mc_activity.APPS:
+                mc_activity.record(ctx, "ws", "frame", "invalid", app=app, opcode=opcode,
+                                   request_bytes=ln, reason="帧格式错误")
+            break
+        if app in mc_activity.APPS:
+            action = {1: "text", 8: "close", 9: "ping", 10: "pong"}[opcode]
+            mc_activity.record(ctx, "ws", action, app=app, opcode=opcode,
+                               masked=bool(masked), request_bytes=ln)
         ctx.session.emit("PROBE", {
             "detail": "websocket_frame", "app": app, "opcode": opcode,
             "payload_bytes": len(payload),
