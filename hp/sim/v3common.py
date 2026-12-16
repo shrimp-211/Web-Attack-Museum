@@ -102,8 +102,10 @@ async def login(ctx, app: str, username: str, password: str,
                 credential_type: str = "password") -> bool:
     # Full retention: the credential store encrypts the submitted password and
     # the AUTH event retains the username/credential reference.
-    return ctx.session.login(username, password, service=app,
-                             credential_type=credential_type)
+    ok = ctx.session.login(username, password, service=app, credential_type=credential_type)
+    if getattr(ctx, "mc_request", None):
+        ctx.mc_request[2]["authenticated"] = bool(ok)
+    return ok
 
 
 def uuid_for(app: str, name: str) -> str:

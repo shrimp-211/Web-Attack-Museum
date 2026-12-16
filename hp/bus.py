@@ -65,6 +65,7 @@ CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id);
 CREATE INDEX IF NOT EXISTS idx_events_src ON events(source_ip);
 CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type);
+CREATE INDEX IF NOT EXISTS idx_events_mc_ts ON events(ts) WHERE event_type='MC_ACTIVITY';
 
 CREATE TABLE IF NOT EXISTS credentials (
     credential_id TEXT PRIMARY KEY,

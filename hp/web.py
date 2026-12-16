@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import logging
+import sqlite3
 import threading
 import time
 import zipfile
@@ -102,6 +103,17 @@ a{color:var(--blue);text-decoration:none}
 .panel{min-width:0;overflow-x:auto} .grid>.panel{margin-bottom:0}
 .page-heading{margin:0 0 16px;font-size:21px} .card .value{font-variant-numeric:tabular-nums}
 #chart{max-height:160px;overflow:auto} #chart meter{width:100%;min-width:50px} #chart td:last-child{text-align:right}
+#mc-form input[type=number]{width:108px}
+#mc-form>*{min-width:0;max-width:100%}
+#mc-feed article{display:grid;grid-template-columns:180px 190px 1fr;gap:8px 20px;padding:15px 0;border-top:1px solid var(--border);line-height:1.8;font-size:13px}
+#mc-feed article>div{overflow-wrap:anywhere}
+#mc-feed button{color:var(--blue);background:none;border:none;padding:0;cursor:pointer}
+#mc-feed button:hover{text-decoration:underline}
+#mc-feed .mc-pair{display:inline-block;margin-right:15px}
+#mc-pager{justify-content:center;align-items:center}
+#mc-pager button:disabled{cursor:default;opacity:.45}
+@media(max-width:850px){#mc-feed article{grid-template-columns:1fr 1fr}#mc-feed article>div:last-child{grid-column:1/-1}}
+@media(max-width:560px){#mc-form>*{flex:1 1 44%}#mc-feed article{grid-template-columns:1fr}#mc-feed article>div:first-child{display:flex;flex-wrap:wrap;gap:0 12px}}
 #tab-real .filters{align-items:center} #tab-real .page-heading{margin:0 auto 0 0}
 #tab-real .list{max-height:clamp(270px,36vh,480px)} #tab-real th{position:sticky;top:0;background:var(--panel);z-index:1}
 #tab-real td{word-break:normal;overflow-wrap:anywhere;vertical-align:middle} #tab-real .tag,#tab-real time{white-space:nowrap}
@@ -119,6 +131,7 @@ a{color:var(--blue);text-decoration:none}
 <nav aria-label="控制台页面">
   <button data-tab="overview" class="active">总览</button>
   <button data-tab="sessions">会话</button>
+  <button data-tab="minecraft">Minecraft</button>
   <button data-tab="events">事件</button>
   <button data-tab="creds">凭据</button>
   <button data-tab="decoys">诱饵</button>
@@ -148,6 +161,37 @@ a{color:var(--blue);text-decoration:none}
       <div class="panel"><h2>事件类型</h2><div id="bytype" class="list"></div></div>
     </div>
     <div class="panel"><h2>最新事件</h2><div class="list" style="max-height:520px"><table id="recent"></table></div></div>
+  </section>
+
+  <section id="tab-minecraft" style="display:none">
+    <h2 class="page-heading">Minecraft 活动</h2>
+    <div class="cards" id="mc-cards"></div>
+    <form id="mc-form" class="filters">
+      <select name="hours" aria-label="时间范围">
+        <option value="1">最近 1 小时</option><option value="24" selected>最近 24 小时</option>
+        <option value="168">最近 7 天</option><option value="720">最近 30 天</option>
+      </select>
+      <select name="channel" aria-label="通道"><option value="">全部通道</option></select>
+      <select name="app" aria-label="应用"><option value="">全部应用</option></select>
+      <select name="action" aria-label="动作"><option value="">全部动作</option></select>
+      <select name="result" aria-label="结果"><option value="">全部结果</option></select>
+      <select name="category" aria-label="命令分类"><option value="">全部命令分类</option></select>
+      <input name="ip" aria-label="来源 IP" placeholder="来源 IP" maxlength="45">
+      <input name="port" aria-label="目标端口" placeholder="目标端口" type="number" min="1" max="65535">
+      <input name="version" aria-label="协议号" placeholder="协议号" type="number" min="0" max="4294967295">
+      <input name="session" aria-label="会话 ID" placeholder="会话 ID" maxlength="24">
+      <button class="btn primary" type="submit">查询 / 刷新</button>
+      <button type="button" id="mc-reset">重置</button>
+    </form>
+    <div class="panel">
+      <h2>活动时间线 <span class="sub">按时间倒序 · 点击会话查看该时段内的完整活动摘要</span></h2>
+      <p class="muted small">一次连接可能产生多条记录。异常包括格式错误、交互未完成和处理错误，记录数不代表攻击次数。</p>
+      <div id="mc-feed"></div>
+    </div>
+    <div class="filters" id="mc-pager">
+      <button id="mc-prev" disabled>上一页</button><span id="mc-status" class="small muted" role="status"></span>
+      <button id="mc-next" disabled>下一页</button>
+    </div>
   </section>
 
   <section id="tab-sessions" style="display:none">
@@ -383,12 +427,13 @@ function setTab(t){
     b.classList.toggle('active', b.dataset.tab===t);
     if(b.dataset.tab===t) b.setAttribute('aria-current','page'); else b.removeAttribute('aria-current');
   });
-  ['overview','sessions','events','creds','decoys','analysis','graph','samples',
+  ['overview','sessions','minecraft','events','creds','decoys','analysis','graph','samples',
    'personas','simulators','ports','real','monitor','ai','integrity','settings','evidence'].forEach(x=>{
     const el=$('#tab-'+x); if(el) el.style.display = x===t ? '' : 'none';
   });
   if(t==='overview') loadOverview();
   if(t==='sessions') loadSessions();
+  if(t==='minecraft') loadMinecraft();
   if(t==='events') loadEvents();
   if(t==='creds') loadCreds();
   if(t==='decoys') loadDecoys();
@@ -450,6 +495,73 @@ function drawChart(series){
       return `<tr><td>${esc(hour)}</td><td><meter min="0" max="${max}" value="${Number(n)}" aria-label="${esc(hour)} 事件数" title="${Number(n)} / ${max}"></meter></td><td>${Number(n)}</td></tr>`;
     }).join('') + '</tbody></table>';
 }
+
+const mcForm = $('#mc-form');
+let mcPage = {cursors:[''], next:null}, mcLoad = 0;
+function mcRow(item, labels){
+  const {action, channel, result, ...details} = item.data;
+  const color = ['invalid','error','denied'].includes(result) ? 'red' :
+    result==='incomplete' ? 'yellow' : ['reply','allowed'].includes(result) ? 'green' : '';
+  const fields = Object.entries(details).map(([k,v])=>{
+    const text = typeof v==='boolean' ? (v?'是':'否') : v;
+    return `<span class="mc-pair"><span class="muted">${esc(labels.fields[k])}</span> ${esc(text)}</span>`;
+  }).join('');
+  return `<article>
+    <div><div class="small muted">${esc(fmt(item.ts))}</div><div class="mono">${esc(item.source_ip)} → ${esc(item.dest_port)}</div>
+    <button class="mono" data-session="${esc(item.session_id)}">${esc(item.session_id)}</button></div>
+    <div><span class="tag blue">${esc(labels.channel[channel])}</span>
+      <span class="tag ${color}">${esc(labels.result[result])}</span><div><b>${esc(labels.action[action])}</b></div></div>
+    <div class="small">${fields}</div></article>`;
+}
+async function loadMinecraft(direction=0){
+  const load = ++mcLoad;
+  const params = direction ? new URLSearchParams(mcPage.params) : new URLSearchParams(new FormData(mcForm));
+  const cursors = direction ? [...mcPage.cursors] : [''];
+  if(direction>0) cursors.push(mcPage.next);
+  if(direction<0) cursors.pop();
+  if(direction) params.set('until',mcPage.until);
+  params.set('before',cursors[cursors.length-1]);
+  $('#mc-prev').disabled = $('#mc-next').disabled = true;
+  $('#mc-status').textContent='正在查询…';
+  try {
+    const d = await api('/api/minecraft?'+params);
+    if(load!==mcLoad) return;
+    for(const key of ['channel','app','action','result','category']){
+      const select = mcForm.elements.namedItem(key);
+      if(select.options.length===1){
+        for(const [value,label] of Object.entries(d.labels[key])) select.add(new Option(label,value));
+      }
+    }
+    const stats = [['n','活动记录','blue'],['sessions','会话',''],['sources','来源 IP','purple'],
+                   ['replies','已响应','green'],['anomalies','异常 / 未完成','red'],['denied','拒绝','']];
+    $('#mc-cards').innerHTML = stats.map(([k,label,color])=>
+      `<div class="card"><div class="label">${label}</div><div class="value ${color}">${esc(d.summary[k].toLocaleString())}</div></div>`).join('');
+    $('#mc-feed').innerHTML=d.items.map(item=>mcRow(item,d.labels)).join('')||
+      '<div class="empty">该时段内没有匹配的 MC 活动。仅显示升级后产生的记录。</div>';
+    mcPage={params,until:d.until,cursors,next:d.next};
+    $('#mc-status').textContent='第 '+cursors.length+' 页 · 截至 '+fmt(d.until/1000);
+    $('#mc-prev').disabled = cursors.length===1;
+    $('#mc-next').disabled = !d.next;
+  } catch(e) {
+    if(load!==mcLoad) return;
+    $('#mc-cards').replaceChildren();
+    $('#mc-feed').textContent = e.message==='HTTP 400' ? '请检查 IP、端口、协议号或会话 ID。' : '查询未完成，请缩短时间范围或稍后重试。';
+    $('#mc-status').textContent='查询失败';
+  }
+}
+mcForm.onsubmit=e=>{e.preventDefault(); loadMinecraft();};
+$('#mc-reset').onclick=()=>{mcForm.reset(); loadMinecraft();};
+$('#mc-next').onclick=()=>loadMinecraft(1);
+$('#mc-prev').onclick=()=>loadMinecraft(-1);
+$('#mc-feed').onclick=e=>{
+  const b=e.target.closest('button[data-session]');
+  if(!b) return;
+  mcForm.reset();
+  mcForm.elements.namedItem('hours').value=mcPage.params.get('hours');
+  mcForm.elements.namedItem('session').value=b.dataset.session;
+  loadMinecraft();
+  mcForm.scrollIntoView({block:'nearest'});
+};
 
 async function loadSessions(){
   const ip = $('#sess-ip').value.trim();
@@ -1246,6 +1358,16 @@ def make_handler(core, token):
                 s = reader.one("SELECT * FROM sessions WHERE session_id=?", (sid,))
                 ev = reader.q("SELECT * FROM events WHERE session_id=? ORDER BY ts LIMIT 5000", (sid,))
                 self._json(200, {"session": s, "events": ev})
+            elif path == "/api/minecraft":
+                from .mc_activity import activity
+                try:
+                    payload = activity(reader, q)
+                except ValueError:
+                    self._json(400, {"error": "invalid filter"})
+                except sqlite3.Error:
+                    self._json(503, {"error": "query unavailable"})
+                else:
+                    self._json(200, payload)
             elif path == "/api/events":
                 limit = min(int(q.get("limit", ["200"])[0]), 2000)
                 ip = q.get("ip", [""])[0]
