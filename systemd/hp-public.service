@@ -1,0 +1,23 @@
+[Unit]
+Description=Export delayed Web Attack Museum public statistics
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/honeypot
+ExecStart=/usr/bin/python3 -I /opt/honeypot/hp/public_stats.py
+StateDirectory=hp-public
+StateDirectoryMode=0755
+UMask=0022
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/var/lib/honeypot/data
+InaccessiblePaths=-/var/lib/honeypot/keys -/var/lib/honeypot/creds -/var/lib/honeypot/quarantine -/run/docker.sock
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=192M
+TimeoutStartSec=30s
+Nice=10

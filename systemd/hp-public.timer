@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh delayed visitor aggregates
+
+[Timer]
+OnCalendar=*-*-* *:16:00
+OnBootSec=2min
+Persistent=yes
+
+[Install]
+WantedBy=timers.target
