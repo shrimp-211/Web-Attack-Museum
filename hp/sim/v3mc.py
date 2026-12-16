@@ -80,7 +80,18 @@ async def _ptero_missing(ctx):
                                 "detail": "The requested resource was not found."}]}, 404)
 
 
+def _observe_target(ctx, server):
+    # Only simulated, resolved instance metadata. Never store a submitted identifier.
+    if getattr(ctx, "mc_request", None):
+        fields = ctx.mc_request[2]
+        fields["instance_found"] = bool(server)
+        if server:
+            fields.update(engine=server["type"], instance_state=server["status"],
+                          online=server["players"], max_players=server["max_players"])
+
+
 async def _ptero_client_server(ctx, app, req, server, resource):
+    _observe_target(ctx, server)
     if not server:
         await _ptero_missing(ctx)
         return
@@ -166,7 +177,8 @@ async def _pterodactyl(ctx, app, req):
             return True
         if p == "/api/application/servers" or p.startswith("/api/application/servers/"):
             servers = []
-            for index, s in enumerate(_servers(ctx), start=1):
+            targets = _servers(ctx)
+            for index, s in enumerate(targets, start=1):
                 obj = _ptero_server_obj(s, ctx)
                 obj["attributes"].update(id=index, node=1, user=1, suspended=False)
                 servers.append(obj)
@@ -175,6 +187,7 @@ async def _pterodactyl(ctx, app, req):
             else:
                 sid = p.removeprefix("/api/application/servers/")
                 match = next((s for s in servers if str(s["attributes"]["id"]) == sid), None)
+                _observe_target(ctx, targets[match["attributes"]["id"]-1] if match else None)
                 if match:
                     await c.j(ctx, match)
                 else:
@@ -224,6 +237,7 @@ async def _wings(ctx, app, req):
     if p.startswith("/api/servers/"):
         sid = p.removeprefix("/api/servers/")
         server = next((s for s in _servers(ctx) if s["uuid"] == sid), None)
+        _observe_target(ctx, server)
         if server:
             await c.j(ctx, {"state": server["status"], "configuration": server})
         else:
@@ -349,6 +363,7 @@ async def _mcsmanager(ctx, app, req):
         if p == "/api/instance" or p.startswith("/api/instances/"):
             sid = f.get("uuid") if p == "/api/instance" else p.removeprefix("/api/instances/")
             s = next((x for x in _servers(ctx) if sid in (x["id"], x["uuid"])), None)
+            _observe_target(ctx, s)
             if not s:
                 await c.j(ctx, {"status": 404, "data": None}, 404)
                 return True

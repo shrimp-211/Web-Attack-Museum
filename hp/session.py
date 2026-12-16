@@ -290,6 +290,9 @@ class Session:
         if self.closed:
             return
         self.closed = True
+        if getattr(self, "_mc_trace", None) is not None:
+            from .mc_activity import finish
+            finish(self, reason)
         self.emit("EXIT", {"reason": reason})
         self._upsert()
 

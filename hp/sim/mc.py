@@ -72,18 +72,24 @@ async def _read_varint(ctx: Ctx, first: int | None = None, timeout: float = 30.0
     return None
 
 
-async def _read_packet(ctx: Ctx, first: int | None = None, timeout: float = 30.0):
+async def _read_packet(ctx: Ctx, first: int | None = None, timeout: float = 30.0, phase="握手"):
+    ctx.mc_bad_frame = False
+    if first is None:
+        start = await ctx.read(1, timeout=timeout)
+        if not start:
+            return None
+        first = start[0]
     length = await _read_varint(ctx, first, timeout)
     # Status, handshake and login-start are all small. Never buffer play data.
     if length is None or not 0 < length <= 4096:
-        if length is not None:
-            record(ctx, ctx.mc_channel, "frame", "invalid", declared=length, reason="长度错误")
-        elif first is not None:
-            record(ctx, ctx.mc_channel, "frame", "invalid", reason="无效整数")
+        ctx.mc_bad_frame = True
+        record(ctx, ctx.mc_channel, "frame", "invalid", phase=phase, declared=length,
+               reason="无效整数" if length is None else "长度错误")
         return None
     data = await ctx.read_exact(length, timeout=timeout)
     if len(data) != length:
-        record(ctx, ctx.mc_channel, "frame", "incomplete", declared=length,
+        ctx.mc_bad_frame = True
+        record(ctx, ctx.mc_channel, "frame", "incomplete", declared=length, phase=phase,
                request_bytes=len(data), reason="包体不全")
         return None
     ctx.mc_frames += 1
@@ -177,13 +183,15 @@ async def _legacy_ping(ctx: Ctx):
                f"\x00{len(names)}\x00{maximum}")
     data = payload.encode("utf-16-be")
     await ctx.send(b"\xff" + struct.pack(">H", len(payload)) + data)
-    record(ctx, ctx.mc_channel, "legacy", "reply", request_bytes=1+len(incoming),
+    kind = ("短请求" if not incoming else "扩展请求" if incoming == b"\x01"
+            else "带频道标记" if incoming.startswith(b"\x01\xfa") else "其他")
+    record(ctx, ctx.mc_channel, "legacy", "reply", legacy_type=kind, request_bytes=1+len(incoming),
            response_bytes=len(data)+3, online=len(names), max_players=maximum)
     ctx.session.emit("PROBE", {"protocol": "minecraft-legacy", "online": len(names),
                                "request_b64": base64.b64encode(incoming).decode("ascii")})
 
 
-async def _java_login(ctx: Ctx, packet: bytes):
+async def _java_login(ctx: Ctx, packet: bytes, wait_ms: int):
     """Capture the full login-start identity, then answer with a whitelist rejection."""
     try:
         n, pos = _field(packet, 1)
@@ -211,7 +219,12 @@ async def _java_login(ctx: Ctx, packet: bytes):
         })
         reply = _packet(0x00, _string(reason))
         await ctx.send(reply)
+        tail = len(packet)-pos-n
+        tail_kind = ("无" if not tail else "不足 16 字节" if tail < 16 else
+                     "恰好 16 字节" if tail == 16 else "多于 16 字节")
         record(ctx, ctx.mc_channel, "login", "denied", reason="白名单",
+               login_wait_ms=wait_ms, name_ascii=username.isascii(), name_bytes=n,
+               name_utf8=username.encode() == packet[pos:pos+n], login_tail=tail_kind,
                version=ctx.mc_version, name_length=len(username),
                standard_name=(len(username)<=16 and username.isascii()
                               and all(c.isalnum() or c=="_" for c in username)),
@@ -226,11 +239,10 @@ async def minecraft_handler(ctx: Ctx):
     ctx.mc_channel = "proxy" if ctx.dest_port == 25577 else "java"
     ctx.mc_frames = 0
     started = time.monotonic()
-    try:
-        await _java(ctx)
-    finally:
-        record(ctx, ctx.mc_channel, "end", "closed", elapsed_ms=elapsed(started),
-               frames=ctx.mc_frames, version=getattr(ctx, "mc_version", None))
+    # On cancellation or an unhandled error Session.close supplies the actual end cause.
+    await _java(ctx)
+    record(ctx, ctx.mc_channel, "end", "closed", elapsed_ms=elapsed(started),
+           frames=ctx.mc_frames, version=getattr(ctx, "mc_version", None))
 
 
 async def _java(ctx: Ctx):
@@ -266,11 +278,20 @@ async def _java(ctx: Ctx):
         ctx.mc_version = protocol
         parts = addr_bytes.split(b"\x00")
         marker = next((p.decode() for p in parts[1:] if p in (b"FML", b"FML2", b"FML3")), "无")
-        record(ctx, channel, "handshake", "seen" if state in (1, 2) else "ignored",
+        host = parts[0]
+        kind = host_kind(host)
+        relation = ("负值" if protocol >= 2**31 else "相同" if protocol == MC_PROTOCOL
+                    else "更高" if protocol > MC_PROTOCOL else "更低")
+        record(ctx, channel, "transfer" if state == 3 else "handshake",
+               "seen" if state in (1, 2) else "ignored",
                version=protocol, server_version=MC_PROTOCOL, same_version=protocol == MC_PROTOCOL,
-               reason=None if state in (1, 2) else "未知状态",
+               version_relation=relation, host_utf8=host.decode("utf-8", "replace").encode() == host,
+               host_labels=len(host.rstrip(b".").split(b".")) if kind == "域名或主机名" else None,
+               trailing_dot=host.endswith(b"."),
+               intent_name={1: "状态查询", 2: "登录", 3: "转移"}.get(state, "未知"),
+               reason=None if state in (1, 2, 3) else "未知状态",
                intent=state, port=port, port_match=port == ctx.dest_port, request_bytes=len(packet),
-               host_bytes=alen, host_kind=host_kind(parts[0]), extra_parts=len(parts)-1, forge=marker)
+               host_bytes=alen, host_kind=kind, extra_parts=len(parts)-1, forge=marker)
         started = time.monotonic()
         ctx.session.emit("PROBE", {"protocol": "minecraft", "protocol_version": protocol,
                                    "legacy_forge": forge, "port": port,
@@ -279,7 +300,10 @@ async def _java(ctx: Ctx):
                                    "server_address_b64": base64.b64encode(addr_bytes).decode("ascii"),
                                    "handshake_b64": base64.b64encode(packet).decode("ascii")})
         if state == 1:
-            nxt = await _read_packet(ctx)
+            nxt = await _read_packet(ctx, phase="状态")
+            status_wait = elapsed(started)
+            if ctx.mc_bad_frame:
+                return
             if not nxt:
                 record(ctx, channel, "status", "incomplete", reason="未收到后续包", wait_ms=elapsed(started))
                 return
@@ -291,7 +315,8 @@ async def _java(ctx: Ctx):
                 return
             if nxt[0] == 0x01:
                 await ctx.send(_packet(0x01, nxt[1:9]))
-                record(ctx, channel, "direct_ping", "reply", wait_ms=elapsed(started), version=protocol)
+                record(ctx, channel, "direct_ping", "reply", wait_ms=status_wait,
+                       request_bytes=len(nxt), response_bytes=len(nxt)+1, version=protocol)
                 ctx.session.emit("EXIT", {"reason": "minecraft_ping_only"})
                 return
             names, maximum = _players(ctx, 20)
@@ -309,25 +334,30 @@ async def _java(ctx: Ctx):
             reply = _packet(0x00, _string(json.dumps(status, ensure_ascii=False)))
             await ctx.send(reply)
             record(ctx, channel, "status", "reply", version=protocol, online=len(names),
+                   status_wait_ms=status_wait, request_bytes=len(nxt),
                    max_players=maximum, response_bytes=len(reply))
             sent = time.monotonic()
-            ping = await _read_packet(ctx, timeout=15)
+            ping = await _read_packet(ctx, timeout=15, phase="延迟探测")
+            ping_wait = elapsed(sent)
             if ping:
                 ctx.session.emit("PROBE", {"protocol": "minecraft-ping",
                                            "packet_b64": base64.b64encode(ping).decode("ascii")})
             if ping and len(ping) == 9 and ping[0] == 0x01:
                 await ctx.send(_packet(0x01, ping[1:9]))
-                record(ctx, channel, "ping", "reply", wait_ms=elapsed(sent), version=protocol)
+                record(ctx, channel, "ping", "reply", wait_ms=ping_wait, version=protocol,
+                       request_bytes=len(ping), response_bytes=len(ping)+1)
             elif ping:
                 record(ctx, channel, "ping", "invalid", reason="非预期包", packet_id=ping[0])
-            else:
-                record(ctx, channel, "ping", "ignored", reason="未收到后续包", wait_ms=elapsed(sent))
+            elif not ctx.mc_bad_frame:
+                record(ctx, channel, "ping", "ignored", reason="未收到后续包", wait_ms=ping_wait)
             ctx.session.emit("EXIT", {"reason": "minecraft_status"})
             return
         if state == 2:
-            nxt = await _read_packet(ctx)
+            nxt = await _read_packet(ctx, phase="登录")
+            if ctx.mc_bad_frame:
+                return
             if nxt and nxt[0] == 0x00:
-                await _java_login(ctx, nxt)
+                await _java_login(ctx, nxt, elapsed(started))
             elif nxt:
                 record(ctx, channel, "login", "invalid", reason="非预期包", packet_id=nxt[0])
             else:
@@ -337,6 +367,7 @@ async def _java(ctx: Ctx):
         record(ctx, channel, "handshake", "invalid", reason="无效整数")
     except Exception:
         record(ctx, channel, "frame", "error", reason="模拟器异常")
+        raise
     ctx.session.emit("EXIT", {"reason": "minecraft_disconnect"})
 
 
@@ -406,6 +437,7 @@ async def rcon_handler(ctx: Ctx):
     authed = False
     started = time.monotonic()
     attempts = accepted = commands = blocked = frames = 0
+    denied_run = max_denied_run = 0
     while not ctx.closed:
         hdr = await ctx.read_exact(4, timeout=300)
         if len(hdr) < 4:
@@ -427,6 +459,7 @@ async def rcon_handler(ctx: Ctx):
         body = payload[8:-2] if n >= 10 else b""
         if rtype == 3:  # SERVERDATA_AUTH
             password = body.split(b"\x00", 1)[0].decode("utf-8", "replace")
+            previous_auth = authed
             authed = ctx.session.login("rcon", password, service="minecraft-rcon")
             ctx.session.emit("PROBE", {"protocol": "minecraft-rcon", "action": "auth",
                                        "username": "rcon", "password": password,
@@ -434,7 +467,10 @@ async def rcon_handler(ctx: Ctx):
                                        "payload_b64": base64.b64encode(payload).decode("ascii")})
             attempts += 1
             accepted += int(authed)
-            record(ctx, "rcon", "auth", "allowed" if authed else "denied", attempts=attempts)
+            denied_run = 0 if authed else denied_run+1
+            max_denied_run = max(max_denied_run, denied_run)
+            record(ctx, "rcon", "auth", "allowed" if authed else "denied", attempts=attempts,
+                   re_auth=attempts > 1, auth_changed=previous_auth != authed)
             await ctx.send(_rcon_packet(rid if authed else -1, 2))
             continue
         if rtype == 2:  # SERVERDATA_EXECCOMMAND
@@ -444,22 +480,30 @@ async def rcon_handler(ctx: Ctx):
                                        "command_bytes": len(body),
                                        "payload_b64": base64.b64encode(payload).decode("ascii")})
             commands += 1
-            category = command_category(command)
+            words = command.split()
+            details = dict(category=command_category(command), command_index=commands,
+                           leading_slash=command.lstrip().startswith("/"),
+                           namespaced=bool(words and ":" in words[0]),
+                           arg_count=max(0, len(words)-1),
+                           has_selector=any(w.partition("[")[0] in ("@a", "@e", "@r", "@p", "@s")
+                                            for w in words[1:]))
             if not authed:
                 blocked += 1
-                record(ctx, "rcon", "command", "denied", category=category, authenticated=False)
+                record(ctx, "rcon", "command", "denied", authenticated=False, **details)
                 await ctx.send(_rcon_packet(rid, 0, b"Not authenticated"))
                 continue
             out = _rcon_reply(ctx, command, "console")
             raw = out.encode("utf-8", "replace")
-            record(ctx, "rcon", "command", "reply", authenticated=True, category=category,
+            record(ctx, "rcon", "command", "reply", authenticated=True, **details,
+                   known_command=not out.startswith("Unknown or incomplete command"), response_empty=not raw,
                    parts=max(1, (len(raw)+3999)//4000), response_bytes=len(raw))
             for i in range(0, max(1, len(raw)), 4000):
                 await ctx.send(_rcon_packet(rid, 0, raw[i:i + 4000]))
             continue
         record(ctx, "rcon", "response" if rtype == 0 else "unknown", "ignored", packet_id=rtype)
     record(ctx, "rcon", "end", "closed", attempts=attempts, accepted=accepted,
-           commands=commands, blocked=blocked, frames=frames, elapsed_ms=elapsed(started))
+           commands=commands, blocked=blocked, frames=frames, elapsed_ms=elapsed(started),
+           max_denied_run=max_denied_run)
     ctx.session.emit("EXIT", {"reason": "rcon_disconnect"})
 
 
@@ -491,8 +535,12 @@ def query_handler(data: bytes, ctx: Ctx) -> bytes | None:
     else:
         action, outcome = "frame", "invalid"
         reason = "魔数错误" if not magic else "非预期包"
-    record(ctx, "query", action, outcome, reason=reason, magic_ok=magic,
-           request_bytes=len(data), response_bytes=len(result or b""))
+    qtype = data[2] if magic and len(data) >= 3 else None
+    form = ("挑战" if qtype == 9 else "基本" if qtype == 0 and len(data) == 11
+            else "完整" if qtype == 0 and len(data) == 15 else "其他")
+    record(ctx, "query", action, outcome, reason=reason, magic_ok=magic, query_type=qtype,
+           query_form=form, padding_ok=data[11:] == bytes(4) if form == "完整" else None,
+           reply_id=result[0] if result else None, request_bytes=len(data), response_bytes=len(result or b""))
     return result
 
 
@@ -558,11 +606,23 @@ def _bedrock_motd(ctx: Ctx) -> str:
             f"§7Survival §8| §aGeyser;Survival;1;19132;19133;")
 
 
+# Passive first-byte labels only. Unknown or peer-only packets still receive no new replies.
+_BEDROCK_TYPES = {
+    0x01: ("ping", "探测"), 0x02: ("open_ping", "探测"), 0x1C: ("pong_peer", "探测"),
+    0x05: ("open1", "协商"), 0x06: ("open_reply1", "协商"),
+    0x07: ("open2", "协商"), 0x08: ("open_reply2", "协商"),
+    0x12: ("already_connected", "通知"), 0x14: ("server_full", "通知"),
+    0x17: ("banned", "通知"), 0x19: ("incompatible", "通知"),
+    0xA0: ("nack", "连接态"), 0xC0: ("ack", "连接态"), 0xFE: ("game", "游戏"),
+}
+
+
 def bedrock_handler(data: bytes, ctx: Ctx) -> bytes | None:
     result = _bedrock(data, ctx)
     pid = data[0] if data else None
-    action = {1: "ping", 5: "open1", 7: "open2", 0xfe: "game"}.get(pid, "unknown")
-    fields = {}
+    default = ("connected", "连接态") if pid is not None and 0x80 <= pid <= 0x8f else ("unknown", "其他")
+    action, family = _BEDROCK_TYPES.get(pid, default)
+    fields = {"packet_family": family, "reply_id": result[0] if result else None}
     outcome = "reply" if result else "ignored"
     if pid in (1, 5, 7):
         offset = 9 if pid == 1 else 1
@@ -571,9 +631,13 @@ def bedrock_handler(data: bytes, ctx: Ctx) -> bytes | None:
             outcome = "invalid"
             fields["reason"] = "长度错误" if fields["magic_ok"] else "魔数错误"
         elif pid == 5:
-            fields["version"] = data[17]
+            fields.update(version=data[17], padded_bytes=len(data)-18,
+                          mtu_offered=int.from_bytes(result[-2:], "big"))
         elif pid == 7:
-            fields["mtu"] = int.from_bytes(data[24:26], "big")
+            fields["address_family"] = {4: "IPv4", 6: "IPv6"}.get(data[17], "其他")
+            offset = 46 if data[17] == 6 else 24
+            if len(data) >= offset+10:
+                fields["mtu"] = int.from_bytes(data[offset:offset+2], "big")
     record(ctx, "bedrock", action, outcome, packet_id=pid, request_bytes=len(data),
            response_bytes=len(result or b""), **fields)
     return result

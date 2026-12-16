@@ -692,7 +692,7 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 async def handle_websocket(ctx, app: str, req) -> bool:
-    from .. import mc_activity
+    from .. import mc_activity, mc_details
     if req["headers"].get("upgrade", "").lower() != "websocket":
         return False
     from .http import _send
@@ -714,9 +714,18 @@ async def handle_websocket(ctx, app: str, req) -> bool:
         "x_client_role": req["headers"].get("x-client-role", ""),
         "user_agent": req["headers"].get("user-agent", ""),
     })
+
+    def incomplete(phase, received, expected):
+        if app in mc_activity.APPS:
+            mc_activity.record(ctx, "ws", "frame", "incomplete", app=app, phase=phase,
+                               request_bytes=received, declared=expected,
+                               reason="包体不全" if phase == "载荷" else "包头不全")
+
     for _ in range(200):
         hdr = await ctx.read_exact(2, timeout=300)
         if len(hdr) < 2:
+            if hdr:
+                incomplete("帧头", len(hdr), 2)
             break
         b1, b2 = hdr[0], hdr[1]
         opcode = b1 & 0x0F
@@ -725,11 +734,13 @@ async def handle_websocket(ctx, app: str, req) -> bool:
         if ln == 126:
             ext = await ctx.read_exact(2, timeout=10)
             if len(ext) < 2:
+                incomplete("长度", len(ext), 2)
                 break
             ln = int.from_bytes(ext, "big")
         elif ln == 127:
             ext = await ctx.read_exact(8, timeout=10)
             if len(ext) < 8:
+                incomplete("长度", len(ext), 8)
                 break
             ln = int.from_bytes(ext, "big")
         if (not masked or b1 & 0xF0 != 0x80 or opcode not in (1, 8, 9, 10)
@@ -740,9 +751,11 @@ async def handle_websocket(ctx, app: str, req) -> bool:
             break
         mask = await ctx.read_exact(4, timeout=10)
         if len(mask) != 4:
+            incomplete("掩码", len(mask), 4)
             break
         payload = await ctx.read_exact(ln, timeout=10) if ln else b""
         if len(payload) != ln:
+            incomplete("载荷", len(payload), ln)
             break
         payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
         try:
@@ -753,9 +766,9 @@ async def handle_websocket(ctx, app: str, req) -> bool:
                                    request_bytes=ln, reason="帧格式错误")
             break
         if app in mc_activity.APPS:
-            action = {1: "text", 8: "close", 9: "ping", 10: "pong"}[opcode]
+            action, details = mc_details.websocket_details(opcode, payload)
             mc_activity.record(ctx, "ws", action, app=app, opcode=opcode,
-                               masked=bool(masked), request_bytes=ln)
+                               masked=bool(masked), request_bytes=ln, **details)
         ctx.session.emit("PROBE", {
             "detail": "websocket_frame", "app": app, "opcode": opcode,
             "payload_bytes": len(payload),

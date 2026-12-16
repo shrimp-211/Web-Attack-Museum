@@ -132,6 +132,14 @@ a{color:var(--blue);text-decoration:none}
 #mc-feed button:hover{text-decoration:underline}
 #mc-feed .mc-pair{display:inline-block;margin-right:15px}
 #mc-pager{justify-content:center;align-items:center}
+#mc-form details{flex-basis:100%}
+#mc-form summary,#mc-feed summary{cursor:pointer;color:var(--blue);width:fit-content;font-size:12px}
+#mc-extra{display:grid;grid-template-columns:repeat(auto-fit,minmax(154px,1fr));gap:8px;margin-top:10px}
+#mc-extra select,#mc-form #mc-extra input{width:100%;min-width:0}
+#mc-feed .mc-notice,#mc-feed .mc-notice .muted{color:var(--yellow)}
+#mc-feed details{margin-top:4px}
+#mc-form select:has(option:checked:not([value=""])){border-color:var(--blue)}
+@media(max-width:560px){#mc-extra{grid-template-columns:repeat(2,minmax(0,1fr))}}
 #mc-pager button:disabled{cursor:default;opacity:.45}
 @media(max-width:850px){#mc-feed article{grid-template-columns:1fr 1fr}#mc-feed article>div:last-child{grid-column:1/-1}}
 @media(max-width:560px){#mc-form>*{flex:1 1 44%}#mc-feed article{grid-template-columns:1fr}#mc-feed article>div:first-child{display:flex;flex-wrap:wrap;gap:0 12px}}
@@ -192,6 +200,7 @@ a{color:var(--blue);text-decoration:none}
         <option value="1">最近 1 小时</option><option value="24" selected>最近 24 小时</option>
         <option value="168">最近 7 天</option><option value="720">最近 30 天</option>
       </select>
+      <select name="focus" aria-label="快捷筛选"><option value="">全部活动</option></select>
       <select name="channel" aria-label="通道"><option value="">全部通道</option></select>
       <select name="app" aria-label="应用"><option value="">全部应用</option></select>
       <select name="action" aria-label="动作"><option value="">全部动作</option></select>
@@ -201,6 +210,23 @@ a{color:var(--blue);text-decoration:none}
       <input name="port" aria-label="目标端口" placeholder="目标端口" type="number" min="1" max="65535">
       <input name="version" aria-label="协议号" placeholder="协议号" type="number" min="0" max="4294967295">
       <input name="session" aria-label="会话 ID" placeholder="会话 ID" maxlength="24">
+      <details id="mc-more">
+        <summary>更多筛选<span id="mc-extra-count"></span></summary>
+        <div id="mc-extra">
+          <select name="engine" aria-label="模拟服务端"><option value="">模拟服务端</option></select>
+          <select name="intent_name" aria-label="握手意图"><option value="">握手意图</option></select>
+          <select name="forge" aria-label="模组标记"><option value="">模组标记</option></select>
+          <select name="packet_family" aria-label="基岩版包类别"><option value="">基岩版包类别</option></select>
+          <select name="dimension" aria-label="地图维度"><option value="">地图维度</option></select>
+          <select name="file_kind" aria-label="文件类别"><option value="">文件类别</option></select>
+          <select name="power" aria-label="电源动作"><option value="">电源动作</option></select>
+          <select name="method" aria-label="HTTP 方法"><option value="">HTTP 方法</option></select>
+          <input type="number" name="status" placeholder="HTTP 响应码" aria-label="HTTP 响应码" min="100" max="599">
+          <select name="phase" aria-label="处理阶段"><option value="">处理阶段</option></select>
+          <select name="reason" aria-label="结果原因"><option value="">结果原因</option></select>
+          <select name="end_cause" aria-label="结束原因"><option value="">结束原因</option></select>
+        </div>
+      </details>
       <button class="btn primary" type="submit">查询 / 刷新</button>
       <button type="button" id="mc-reset">重置</button>
     </form>
@@ -534,22 +560,35 @@ function drawChart(series){
 const mcForm = $('#mc-form');
 let mcPage = {cursors:[''], next:null}, mcLoad = 0;
 function mcRow(item, labels){
-  const {action, channel, result, ...details} = item.data;
+  const {action, channel, result, step, previous, gap_ms, streak, ...details} = item.data;
   const color = ['invalid','error','denied'].includes(result) ? 'red' :
     result==='incomplete' ? 'yellow' : ['reply','allowed'].includes(result) ? 'green' : '';
-  const fields = Object.entries(details).map(([k,v])=>{
-    const text = typeof v==='boolean' ? (v?'是':'否') : v;
-    return `<span class="mc-pair"><span class="muted">${esc(labels.fields[k])}</span> ${esc(text)}</span>`;
-  }).join('');
+  const priority = ['reason','app','method','status','file_kind','power','dimension','phase',
+                    'intent_name','engine','instance_found','category','version','prior_seen','last_action','observations','active_ms'];
+  const states = {running:'运行中',starting:'启动中',stopped:'已停止'};
+  if(details.instance_state) details.instance_state=states[details.instance_state];
+  if(details.engine) details.engine=labels.engine[details.engine];
+  const entries = Object.entries(details);
+  const fields = entries.sort(([a],[b])=>Number(priority.includes(b))-Number(priority.includes(a))).map(([k,v])=>{
+    const text = k==='last_action' ? labels.action[v] : typeof v==='boolean' ? (v?'是':'否') : v;
+    const warn = ['prior_seen','same_version','port_match','magic_ok','padding_ok','instance_found'].includes(k) && v===false;
+    return `<span class="mc-pair${warn?' mc-notice':''}"><span class="muted">${esc(labels.fields[k])}</span> ${esc(text)}</span>`;
+  });
+  const extra = fields.length > 6 ? `<details><summary>另有 ${fields.length-6} 项详情</summary>${fields.slice(6).join('')}</details>` : '';
+  const from = previous ? `<div class="muted small">上一步 ${esc(labels.action[previous])} · +${esc(gap_ms)} ms</div>` : '';
+  const repeated = streak ? `<span class="tag yellow">连续 ${esc(streak)} 次</span>` : '';
   return `<article>
     <div><div class="small muted">${esc(fmt(item.ts))}</div><div class="mono">${esc(item.source_ip)} → ${esc(item.dest_port)}</div>
-    <button class="mono" data-session="${esc(item.session_id)}">${esc(item.session_id)}</button></div>
+    <button type="button" class="mono" data-session="${esc(item.session_id)}">${esc(item.session_id)}</button></div>
     <div><span class="tag blue">${esc(labels.channel[channel])}</span>
-      <span class="tag ${color}">${esc(labels.result[result])}</span><div><b>${esc(labels.action[action])}</b></div></div>
-    <div class="small">${fields}</div></article>`;
+      <span class="tag ${color}">${esc(labels.result[result])}</span>${repeated}
+      <div><b>${step?'#'+esc(step)+' · ':''}${esc(labels.action[action])}</b></div>${from}</div>
+    <div class="small">${fields.slice(0,6).join('')}${extra}</div></article>`;
 }
 async function loadMinecraft(direction=0){
   const load = ++mcLoad;
+  const activeExtra = [...$('#mc-extra').querySelectorAll('select,input')].filter(el=>el.value).length;
+  $('#mc-extra-count').textContent = activeExtra ? ' · 已选 '+activeExtra+' 项' : '';
   const params = direction ? new URLSearchParams(mcPage.params) : new URLSearchParams(new FormData(mcForm));
   const cursors = direction ? [...mcPage.cursors] : [''];
   if(direction>0) cursors.push(mcPage.next);
@@ -561,10 +600,11 @@ async function loadMinecraft(direction=0){
   try {
     const d = await api('/api/minecraft?'+params);
     if(load!==mcLoad) return;
-    for(const key of ['channel','app','action','result','category']){
-      const select = mcForm.elements.namedItem(key);
+    for(const select of mcForm.querySelectorAll('select:not([name=hours])')){
       if(select.options.length===1){
-        for(const [value,label] of Object.entries(d.labels[key])) select.add(new Option(label,value));
+        const options = Object.entries(d.labels[select.name]);
+        if(select.name==='action') options.sort((a,b)=>a[1].localeCompare(b[1],'zh-CN'));
+        for(const [value,label] of options) select.add(new Option(label,value));
       }
     }
     const stats = [['n','活动记录','blue'],['sessions','会话',''],['sources','来源 IP','purple'],
@@ -580,11 +620,16 @@ async function loadMinecraft(direction=0){
   } catch(e) {
     if(load!==mcLoad) return;
     $('#mc-cards').replaceChildren();
-    $('#mc-feed').textContent = e.message==='HTTP 400' ? '请检查 IP、端口、协议号或会话 ID。' : '查询未完成，请缩短时间范围或稍后重试。';
+    $('#mc-feed').textContent = e.message==='HTTP 400' ? '请检查筛选条件、响应码或会话 ID。' : '查询未完成，请缩短时间范围或稍后重试。';
     $('#mc-status').textContent='查询失败';
   }
 }
 mcForm.onsubmit=e=>{e.preventDefault(); loadMinecraft();};
+mcForm.elements.namedItem('focus').onchange=()=>mcForm.requestSubmit();
+mcForm.oninput=()=>{
+  $('#mc-prev').disabled = $('#mc-next').disabled = true;
+  $('#mc-status').textContent='筛选条件已修改，请查询';
+};
 $('#mc-reset').onclick=()=>{mcForm.reset(); loadMinecraft();};
 $('#mc-next').onclick=()=>loadMinecraft(1);
 $('#mc-prev').onclick=()=>loadMinecraft(-1);
