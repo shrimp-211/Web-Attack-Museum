@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from .event_context import describe
+from .guard_log import GuardLog
 from .util import canonical, sha256_hex, now
 
 SCHEMA = """
@@ -274,6 +275,7 @@ class EventBus:
         self.events_dir = Path(events_dir)
         self.retention_days = retention_days
         limits = limits or {}
+        self.guards = GuardLog(limits.get("guard_interval", 10))
         self.q = BudgetQueue(max(16, int(limits.get("queue_items", 8192))),
                              max(65536, int(limits.get("queue_bytes", 33554432))))
         self.reserve = max(0, int(limits.get("min_free_bytes", 536870912)))
@@ -362,10 +364,13 @@ class EventBus:
         t = time.monotonic()
         if t >= self._check_after and self.reserve:
             self._check_after = t+1
+            was_low = self.low_disk
             try:
                 self.low_disk = min(shutil.disk_usage(p).free for p in (self.events_dir, self.db_path.parent)) < self.reserve
             except OSError:
                 self.low_disk = True
+            if self.low_disk != was_low:
+                self.guards.record("storage_pause" if self.low_disk else "storage_recovered")
         return self.low_disk
 
     @property
@@ -376,11 +381,24 @@ class EventBus:
 
     def submit(self, item: dict):
         # Never wait on disk or a stalled consumer while holding the session lock.
-        if (self._stop.is_set() or self.disk_low() or time.monotonic() < self._pause_until
-                or not self.q.offer(item)):
-            self.dropped += 1
-            return False
-        return True
+        if self.disk_low():
+            reason = "storage_low"
+        elif self._stop.is_set() or time.monotonic() < self._pause_until:
+            reason = "writer_paused"
+        elif not self.q.offer(item):
+            reason = "queue_full"
+        else:
+            return True
+        self._lost(reason, item)
+        return False
+
+    def _lost(self, reason, item):
+        self.dropped += 1
+        row = item.get("event") or item.get("row") or {}
+        if not isinstance(row, dict):
+            row = {}
+        kind = (row.get("event_type") or "OTHER") if item.get("kind") == "event" else "OTHER_WRITE"
+        self.guards.record(reason, row.get("protocol"), row.get("dest_port"), kind=kind)
 
     def emit(self, event: dict) -> str:
         if "context" not in event:
@@ -432,10 +450,38 @@ class EventBus:
                                               "action": action, "detail": detail}})
 
     # ---- writer ----------------------------------------------------------
+    def _flush_guards(self, db, force=False):
+        # Bypass the normal queue, but never bypass the disk reserve or the
+        # writer cooldown. In-flight IDs survive retries, including SQL errors.
+        if self.disk_low() or time.monotonic() < self._pause_until:
+            self.guards.fallback(force)
+            return
+        # At shutdown drain a possible retry batch and the newer counters.
+        for _ in range(2 if force else 1):
+            batch = self.guards.prepare(force)
+            if not batch:
+                return
+            try:
+                written = self._apply_batch(db, batch, guard_batch=True)
+                self._journal.flush()
+                db.commit()
+                self.written += written
+            except Exception:
+                self.failures += 1
+                self._pause_until = time.monotonic()+2
+                try:
+                    db.rollback()
+                except sqlite3.Error:
+                    pass
+                self.guards.fallback(force)
+                return
+            self.guards.committed()
+
     def _writer_loop(self):
         assert self._db is not None
         db = self._db
         while not self._stop.is_set() or not self.q.empty():
+            self._flush_guards(db)
             batch = []
             try:
                 item = self.q.get(timeout=0.5)
@@ -453,16 +499,20 @@ class EventBus:
                 except queue.Empty:
                     break
             if self.disk_low() or time.monotonic() < self._pause_until:
-                self.dropped += len(batch)
+                reason = "storage_low" if self.low_disk else "writer_paused"
+                for item in batch:
+                    self._lost(reason, item)
                 continue
             try:
-                self._apply_batch(db, batch)
-                db.commit()
+                written = self._apply_batch(db, batch)
                 if self._journal:
                     self._journal.flush()
+                db.commit()
+                self.written += written
             except Exception as exc:  # never let one bad row kill the writer
                 self.failures += 1
-                self.dropped += len(batch)
+                for item in batch:
+                    self._lost("writer_failure", item)
                 self._pause_until = time.monotonic()+2
                 try:
                     db.rollback()
@@ -474,22 +524,28 @@ class EventBus:
                 except Exception:
                     pass
 
-    def _apply_batch(self, db: sqlite3.Connection, batch: list[dict]):
+        self._flush_guards(db, force=True)
+
+    def _apply_batch(self, db: sqlite3.Connection, batch: list[dict], *, guard_batch=False) -> int:
         event_rows = []
         for item in batch:
             kind = item.get("kind")
             if kind == "event":
                 evt = item["event"]
-                with self._lock:
-                    body = {k: v for k, v in evt.items() if k != "evidence_hash"}
-                    prev = self._last_hash
-                    digest = sha256_hex(prev.encode() + canonical(body))
-                    evt["evidence_hash"] = digest
-                    self._open_journal(evt["ts"])
-                    line = json.dumps({"prev_hash": prev, "hash": digest, "event": evt},
-                                      ensure_ascii=False, separators=(",", ":"))
-                    self._journal.write((line + "\n").encode("utf-8"))
-                    self._last_hash = digest
+                digest = item.get("_journaled") if guard_batch else None
+                if digest is None:
+                    with self._lock:
+                        body = {k: v for k, v in evt.items() if k != "evidence_hash"}
+                        prev = self._last_hash
+                        digest = sha256_hex(prev.encode() + canonical(body))
+                        evt["evidence_hash"] = digest
+                        self._open_journal(evt["ts"])
+                        line = json.dumps({"prev_hash": prev, "hash": digest, "event": evt},
+                                          ensure_ascii=False, separators=(",", ":"))
+                        self._journal.write((line + "\n").encode("utf-8"))
+                        self._last_hash = digest
+                    if guard_batch:
+                        item["_journaled"] = digest
                 event_rows.append((
                     evt["event_id"], evt["ts"], evt.get("ts_iso"), evt.get("session_id"),
                     evt.get("campaign_id"), evt.get("source_ip"), evt.get("source_port"),
@@ -500,7 +556,6 @@ class EventBus:
                     json.dumps(evt.get("data", {}), ensure_ascii=False), digest,
                     json.dumps(evt.get("context", {}), ensure_ascii=False, separators=(",", ":")),
                 ))
-                self.written += 1
             elif kind == "session":
                 r = item["row"]
                 db.execute("""INSERT INTO sessions (session_id,campaign_id,source_ip,source_port,dest_port,
@@ -611,6 +666,7 @@ class EventBus:
                            (r["ts"], r["actor"], r["action"], r["detail"]))
         if event_rows:
             db.executemany("INSERT OR IGNORE INTO events (event_id,ts,ts_iso,session_id,campaign_id,source_ip,source_port,dest_port,protocol,service_id,persona_id,event_type,phase,origin,confidence,seq,parent_event_id,data,evidence_hash,context_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", event_rows)
+        return len(event_rows)
 
     def purge(self, retention_days: int | None = None):
         days = retention_days if retention_days is not None else self.retention_days

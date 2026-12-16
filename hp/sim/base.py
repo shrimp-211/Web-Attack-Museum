@@ -1,6 +1,7 @@
 """Handler context shared by all protocol simulators."""
 from __future__ import annotations
 
+from ..guard_log import note
 from ..guards import busy
 
 import asyncio
@@ -86,6 +87,7 @@ class Ctx:
 
     async def read_exact(self, n: int, timeout: float | None = None) -> bytes:
         if n < 0 or n > 4*1024*1024+2:
+            note(self.core, "frame_size", "tcp", self.dest_port)
             self.closed = True
             return b""
         buf = bytearray()
@@ -107,6 +109,7 @@ class Ctx:
             buf += chunk
         line, sep, rest = buf.partition(b"\n")
         if not sep or len(line) > limit:
+            note(self.core, "frame_size", "tcp", self.dest_port)
             self.closed = True
             return b""
         self.line_complete = True

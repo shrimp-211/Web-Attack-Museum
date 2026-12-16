@@ -5,6 +5,7 @@ import asyncio
 import os
 import time
 
+from ..guard_log import note
 from ..guards import BODY_SLOTS, busy
 from ..util import rand_id, sanitize_filename, sha256_hex
 from .base import Ctx
@@ -105,6 +106,7 @@ class FTPSession:
             return b""
         try:
             data = await asyncio.wait_for(r.readexactly(1024*1024+1), 20)
+            note(self.ctx.core, "ftp_limit", "tcp", self.ctx.dest_port)
             self.ctx.session.add_bytes(inb=len(data))
             data = b""
         except asyncio.IncompleteReadError as exc:
@@ -213,6 +215,7 @@ class FTPSession:
                 await self.reply("226 Transfer complete.")
         elif cmd in ("STOR", "APPE"):
             if not BODY_SLOTS.acquire(blocking=False):
+                note(ctx.core, "body_busy", "tcp", ctx.dest_port)
                 await self.close_data()
                 await self.reply("452 Insufficient resources")
                 return True

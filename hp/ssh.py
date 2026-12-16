@@ -13,6 +13,7 @@ import time
 
 import paramiko
 
+from .guard_log import note
 from .shell import PowerShell, VirtualShell
 from .util import rand_id, sanitize_filename, sha256_hex
 
@@ -154,11 +155,13 @@ class SSHListener(threading.Thread):
             except OSError:
                 break
             if not self.slots.acquire(blocking=False):
+                note(self.core, "ssh_busy", "tcp", self.port)
                 conn.close()
                 continue
             try:
                 threading.Thread(target=self._serve, args=(conn, addr), daemon=True).start()
             except RuntimeError:
+                note(self.core, "ssh_busy", "tcp", self.port)
                 self.slots.release()
                 conn.close()
         try:
@@ -378,6 +381,7 @@ class SSHListener(threading.Thread):
                     break
                 ln = struct.unpack(">I", lb)[0]
                 if ln == 0 or ln > 1024 * 1024:
+                    note(self.core, "frame_size", "tcp", session.dest_port)
                     break
                 pkt = self._rx(chan, ln)
                 if len(pkt) < 5:
@@ -393,6 +397,7 @@ class SSHListener(threading.Thread):
                 body = pkt[5:]
                 try:
                     if typ in (3, 11) and len(handles) >= 32:
+                        note(self.core, "sftp_limit", "tcp", session.dest_port)
                         _sf_send(chan, self._status(rid, 4))
                         continue
                     if typ == 16:  # REALPATH
@@ -460,6 +465,7 @@ class SSHListener(threading.Thread):
                             _sf_send(chan, self._status(rid, 4)); continue
                         old = fs.read(st["path"]) or b""
                         if offset + len(data) > 1024 * 1024:
+                            note(self.core, "sftp_limit", "tcp", session.dest_port)
                             _sf_send(chan, self._status(rid, 4))
                             continue
                         if offset > len(old):
@@ -569,6 +575,7 @@ class SSHListener(threading.Thread):
                     break
                 buf += data.decode("utf-8", "replace")
                 if len(buf) > 262144:
+                    note(self.core, "frame_size", "tcp", session.dest_port)
                     return
                 while "]]>]]>" in buf:
                     chunk, buf = buf.split("]]>]]>", 1)
@@ -651,6 +658,7 @@ class SSHListener(threading.Thread):
                         return
                     elif ch >= " ":
                         if len(buf) >= 8192:
+                            note(self.core, "frame_size", "tcp", session.dest_port)
                             return
                         buf += ch
                         chan.send(ch.encode())

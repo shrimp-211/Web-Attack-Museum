@@ -14,6 +14,7 @@ import threading
 import time
 from pathlib import Path
 
+from .guard_log import note
 from .util import campaign_id, event_id, iso, now
 
 log = logging.getLogger("hp.credcapture")
@@ -55,6 +56,7 @@ class DynamicAuthCollector(threading.Thread):
                                 line = fh.readline(65537)
                             self.offset = fh.tell()
                             self.core.bus.dropped += 1
+                            note(self.core, "log_line")
                             continue
                         if not line:
                             break

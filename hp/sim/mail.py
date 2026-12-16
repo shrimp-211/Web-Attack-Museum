@@ -5,6 +5,7 @@ import base64
 import os
 import time
 
+from ..guard_log import note
 from ..guards import BODY_SLOTS, busy
 from ..util import b64d, rand_id, sha256_hex
 from .base import Ctx
@@ -83,12 +84,14 @@ async def smtp_handler(ctx: Ctx):
             await ctx.sendline("250 2.1.0 Ok")
         elif up.startswith("RCPT TO:"):
             if len(rcpts) >= 100:
+                note(ctx.core, "smtp_limit", "tcp", ctx.dest_port)
                 await ctx.sendline("452 Too many recipients")
                 continue
             rcpts.append(line[8:].strip().strip("<>"))
             await ctx.sendline("250 2.1.5 Ok")
         elif up == "DATA":
             if not BODY_SLOTS.acquire(blocking=False):
+                note(ctx.core, "body_busy", "tcp", ctx.dest_port)
                 await ctx.sendline("452 Insufficient resources")
                 return
             try:
@@ -98,12 +101,14 @@ async def smtp_handler(ctx: Ctx):
                 while True:
                     dl = await ctx.read_line_text(timeout=120)
                     if not ctx.line_complete:
+                        note(ctx.core, "smtp_incomplete", "tcp", ctx.dest_port)
                         return
                     if dl.strip("\r") == ".":
                         break
                     chunks.append(dl + "\r\n")
                     total += len(dl.encode())+2
                     if total > 1024 * 1024 or len(chunks) > 8192:
+                        note(ctx.core, "smtp_limit", "tcp", ctx.dest_port)
                         await ctx.sendline("552 Message too large")
                         return
                 content = ("Received: from %s\r\nFrom: %s\r\nTo: %s\r\nSubject: (no subject)\r\n\r\n" %

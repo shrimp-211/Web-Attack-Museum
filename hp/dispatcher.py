@@ -19,6 +19,7 @@ import struct
 import time
 from pathlib import Path
 
+from .guard_log import note
 from .backendproxy import try_backend
 from .guards import busy
 from .sim import METADATA_TCP, METADATA_UDP, UDP_SERVICES, REG, http
@@ -129,7 +130,9 @@ class Dispatcher:
 
     async def _client_cb(self, reader, writer):
         limits = self.core.settings.limits
-        if len(self.tasks) >= int(limits.get("global_sessions", 500)) or busy(self.core):
+        full = len(self.tasks) >= int(limits.get("global_sessions", 500))
+        if full or busy(self.core):
+            note(self.core, "global_limit" if full else "admission", "tcp")
             self.core.sessions.rejected += 1
             writer.close()
             return
@@ -226,6 +229,7 @@ class Dispatcher:
                     sess.tls = True
                     tls = True
                 except Exception as exc:
+                    note(self.core, "tls_failed", "tcp", dest_port)
                     sess.emit("ERROR", {"detail": "tls_handshake_failed", "error": str(exc)[:200]})
                     return
             elif dest_port in SERVER_FIRST_PORTS or (
@@ -328,6 +332,7 @@ class Dispatcher:
             log.warning("handler error port=%s: %s", getattr(sess, "dest_port", "?"), exc)
             log.debug("handler traceback: %s", traceback.format_exc())
             if sess:
+                note(self.core, "handler_error", "tcp", sess.dest_port)
                 sess.emit("ERROR", {"detail": str(exc)[:300],
                                     "trace": traceback.format_exc()[-500:]})
             reason = "error"
@@ -458,6 +463,7 @@ class UDPDispatcher:
         self.tokens = min(self.packet_limit, self.tokens+(now-self.updated)*self.packet_limit)
         self.updated = now
         if self.tokens < 1 or busy(self.core):
+            note(self.core, "udp_rate" if self.tokens < 1 else "admission", "udp", dst_port)
             self.throttled += 1
             return
         self.tokens -= 1
@@ -468,6 +474,7 @@ class UDPDispatcher:
             session, _ = ent
         if session is None or getattr(session, "closed", False):
             if len(self.sessions) >= int(self.core.settings.limits.get("global_sessions", 500)):
+                note(self.core, "global_limit", "udp", dst_port)
                 self.throttled += 1
                 return
             persona = self.core.persona_for(src_ip)
@@ -500,6 +507,7 @@ class UDPDispatcher:
                 # generic UDP: record and stay silent
                 reply = None
         except Exception as exc:
+            note(self.core, "handler_error", "udp", dst_port)
             session.emit("ERROR", {"detail": f"udp handler: {exc}"})
         if reply:
             sent = self._send_reply(src_ip, src_port, dst_ip, dst_port, reply)

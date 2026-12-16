@@ -7,6 +7,7 @@ import re
 import time
 from contextlib import closing
 
+from .guard_log import note
 from . import mc_details
 
 CHANNELS = {"msmp": "服务端管理 RPC", "classic": "Classic", "lan": "局域网公告",
@@ -207,6 +208,10 @@ def record(ctx, channel, action, result="seen", **fields):
     data = clean(dict(channel=channel, action=action, result=result, **fields))
     if not {"channel", "action", "result"} <= data.keys():
         return
+    if result in ("invalid", "incomplete", "denied", "error"):
+        reason = "mc_invalid" if result == "error" else "mc_"+result
+        transport = getattr(session, "protocol", "udp" if channel in ("lan", "bedrock", "query") else "tcp")
+        note(getattr(ctx, "core", None), reason, transport, getattr(ctx, "dest_port", getattr(ctx, "dst_port", None)))
     trace = getattr(session, "_mc_trace", None)
     if trace is None:
         session._mc_trace = trace = Trace()

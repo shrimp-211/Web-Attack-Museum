@@ -6,6 +6,7 @@ from collections import Counter
 
 METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE")
 GROUPS = {
+    "GUARD": "防护摘要",
     "CONNECT": "连接", "EXIT": "结束", "ERROR": "错误", "AUTH": "认证", "ACCESS": "访问",
     "PROBE": "协议交互", "RECON": "探测", "MC_ACTIVITY": "MC 活动", "HTTP_RESULT": "HTTP 响应",
     "EXEC": "命令", "FILE": "文件", "UPLOAD": "上传", "DOWNLOAD": "下载", "DECEPTION": "诱饵",
