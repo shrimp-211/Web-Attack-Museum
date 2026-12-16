@@ -30,11 +30,10 @@ class DynamicAuthCollector(threading.Thread):
         # hp-core was restarting are not lost.  The in-memory `seen` set
         # suppresses duplicates within one process.
         self.offset = 0
-        self.seen: set[str] = set()
+        self.seen: set[int] = set()
 
     def run(self):
-        # Start at EOF: old attempts are already supposed to be in the DB; only
-        # new PAM captures are ingested.  If the file is absent, poll.
+        # Bound line length and per-pass work even for an existing large log.
         while not self.stop_event.is_set():
             try:
                 if not self.path.exists():
@@ -47,8 +46,16 @@ class DynamicAuthCollector(threading.Thread):
                     self.offset = 0
                 with open(self.path, "r", encoding="utf-8", errors="replace") as fh:
                     fh.seek(self.offset)
-                    while True:
-                        line = fh.readline()
+                    for _ in range(256):
+                        if self.stop_event.is_set() or getattr(self.core.bus, "pressured", False) is True:
+                            break
+                        line = fh.readline(65537)
+                        if len(line) > 65536:
+                            while line and not line.endswith("\n") and not self.stop_event.is_set():
+                                line = fh.readline(65537)
+                            self.offset = fh.tell()
+                            self.core.bus.dropped += 1
+                            continue
                         if not line:
                             break
                         self.offset = fh.tell()
@@ -60,11 +67,13 @@ class DynamicAuthCollector(threading.Thread):
 
     def _handle_line(self, line: str):
         line = (line or "").strip()
-        if not line or line in self.seen:
+        if not line or hash(line) in self.seen:
             return
         try:
             obj = json.loads(line)
         except Exception:
+            return
+        if not isinstance(obj, dict):
             return
         username = str(obj.get("username", ""))
         password = str(obj.get("password", ""))
@@ -75,7 +84,7 @@ class DynamicAuthCollector(threading.Thread):
         # Keep a bounded in-memory dedupe set for at-least-once file tails.
         if len(self.seen) > 50000:
             self.seen.clear()
-        self.seen.add(line)
+        self.seen.add(hash(line))
         try:
             self.core.creds.capture(
                 username=username, password=password, service=service,

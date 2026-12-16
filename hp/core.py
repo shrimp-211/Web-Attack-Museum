@@ -30,7 +30,7 @@ class Core:
         self.personas = build_personas(cfg)
         self.persona_set = PersonaSet(self.personas, self.settings.get("persona_pin"))
         self.bus = EventBus(self.paths.db, self.paths.events,
-                            int(self.settings.get("retention_days", 30)))
+                            int(self.settings.get("retention_days", 30)), limits=self.settings.limits)
         self.bus.start()
         self.creds = CredStore(self.paths, self.bus, self.personas)
         self.creds.register_personas()

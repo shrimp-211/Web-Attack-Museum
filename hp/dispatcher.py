@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 from .backendproxy import try_backend
+from .guards import busy
 from .sim import METADATA_TCP, METADATA_UDP, UDP_SERVICES, REG, http
 from .sim.base import Ctx, MetadataCtx
 from .sim import udp as udp_sim
@@ -108,8 +109,7 @@ class Dispatcher:
             cert, key = _ensure_tls_cert(self.core.paths)
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(cert, key)
-            ctx.minimum_version = ssl.TLSVersion.TLSv1
-            ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             self._ssl = ctx
         except Exception as exc:
             log.warning("TLS init failed: %s", exc)
@@ -128,7 +128,18 @@ class Dispatcher:
         self._udp.start()
 
     async def _client_cb(self, reader, writer):
-        task = asyncio.create_task(self._handle(reader, writer))
+        limits = self.core.settings.limits
+        if len(self.tasks) >= int(limits.get("global_sessions", 500)) or busy(self.core):
+            self.core.sessions.rejected += 1
+            writer.close()
+            return
+        async def serve():
+            try:
+                await asyncio.wait_for(self._handle(reader, writer),
+                                       max(10, int(limits.get("session_seconds", 900))))
+            except asyncio.TimeoutError:
+                writer.close()
+        task = asyncio.create_task(serve())
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
@@ -165,7 +176,7 @@ class Dispatcher:
             if sess is None:
                 writer.close()
                 try:
-                    await writer.wait_closed()
+                    await asyncio.wait_for(writer.wait_closed(), 3)
                 except Exception:
                     pass
                 return
@@ -311,7 +322,7 @@ class Dispatcher:
             await handler(ctxobj)
             reason = "handler_end"
         except asyncio.CancelledError:
-            reason = "cancelled"
+            reason = "resource_limit" if sess and sess.exhausted else "cancelled"
         except Exception as exc:
             import traceback
             log.warning("handler error port=%s: %s", getattr(sess, "dest_port", "?"), exc)
@@ -325,7 +336,7 @@ class Dispatcher:
                 self.core.sessions.end(sess, reason)
             try:
                 writer.close()
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), 3)
             except Exception:
                 pass
 
@@ -345,6 +356,8 @@ class Dispatcher:
         return srv.sockets[0].getsockname()[1]
 
     def stop(self):
+        for task in list(self.tasks):
+            task.cancel()
         for s in self.servers:
             s.close()
         if self._udp:
@@ -375,6 +388,10 @@ class UDPDispatcher:
         self.sessions: dict[tuple, tuple] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
         self.last_sweep = time.time()
+        self.packet_limit = max(1, int(self.core.settings.limits.get("udp_per_second", 1500)))
+        self.tokens = self.packet_limit
+        self.updated = time.monotonic()
+        self.throttled = 0
 
     def start(self):
         port = int(self.core.settings["udp_proxy_port"])
@@ -415,6 +432,7 @@ class UDPDispatcher:
     def _readable(self):
         if not self.sock:
             return
+        self._sweep()
         for _ in range(64):
             try:
                 data, anc, flags, addr = self.sock.recvmsg(65535, socket.CMSG_SPACE(64))
@@ -434,15 +452,24 @@ class UDPDispatcher:
             if dst_port is None:
                 continue  # not transparently intercepted
             self._dispatch(data, addr[0], addr[1], dst_ip, dst_port)
-        self._sweep()
 
     def _dispatch(self, data: bytes, src_ip: str, src_port: int, dst_ip: str, dst_port: int):
+        now = time.monotonic()
+        self.tokens = min(self.packet_limit, self.tokens+(now-self.updated)*self.packet_limit)
+        self.updated = now
+        if self.tokens < 1 or busy(self.core):
+            self.throttled += 1
+            return
+        self.tokens -= 1
         key = (src_ip, src_port, dst_ip, dst_port)
         ent = self.sessions.get(key)
         session = None
         if ent:
             session, _ = ent
-        if session is None or session.closed:
+        if session is None or getattr(session, "closed", False):
+            if len(self.sessions) >= int(self.core.settings.limits.get("global_sessions", 500)):
+                self.throttled += 1
+                return
             persona = self.core.persona_for(src_ip)
             service = UDP_SERVICES.get(
                 dst_port, REG.service_for(dst_port) or f"udp/{dst_port}")
@@ -454,6 +481,10 @@ class UDPDispatcher:
             self.sessions[key] = (session, time.time())
         else:
             self.sessions[key] = (session, time.time())
+        if getattr(session, "exhausted", False) is True:
+            self.core.sessions.end(session, "resource_limit")
+            self.sessions.pop(key, None)
+            return
         session.add_bytes(inb=len(data))
         handler = udp_sim.HANDLERS.get(dst_port)
         ctx = _UDPCtx(session, session.persona, self.core, src_ip, src_port, dst_port)
@@ -491,8 +522,12 @@ class UDPDispatcher:
                     pass
                 s.bind((dst_ip, dst_port))
                 s.setblocking(False)
+                if len(self.reply_socks) >= 128:
+                    self.reply_socks.pop(next(iter(self.reply_socks))).close()
                 self.reply_socks[key] = s
             except OSError as exc:
+                if s is not None:
+                    s.close()
                 log.debug("udp reply socket %s:%s failed: %s", dst_ip, dst_port, exc)
                 return
         try:

@@ -30,6 +30,25 @@ groups:
           severity: critical
         annotations:
           summary: "Honeypot dropped events"
+      - alert: HoneypotStorageReserve
+        expr: hp_storage_low == 1
+        labels:
+          severity: critical
+        annotations:
+          summary: "Evidence storage reserve reached"
+      - alert: HoneypotAdmissionPaused
+        expr: hp_admission_paused == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Honeypot admission paused for one minute"
+      - alert: HoneypotWriterFailures
+        expr: increase(hp_writer_failures_total[5m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Honeypot event batch failed"
       - alert: HighMemoryUsage
         expr: (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 0.9
         for: 5m

@@ -33,7 +33,7 @@
 | Prometheus | 127.0.0.1:9090 | 容器，抓取 11 个目标（含 hp-core/节点/真实服务/三个专用后端/blackbox/PG exporter） |
 | Alertmanager | 127.0.0.1:9093 | 容器，扫描/爆破/磁盘/容器等告警 |
 | node-exporter | 127.0.0.1:9100 | 容器，主机 CPU/内存/磁盘/网络 |
-| hp-core 指标 | 0.0.0.0:9101 | 会话/事件/凭据/诱饵/上传/容器资源 |
+| hp-core 指标 | 127.0.0.1:9101，容器脚本另绑定 Docker 网关 | 会话/事件/凭据/诱饵/上传/容器资源 |
 | PCAP | — | `/var/lib/hp-pcap/`，按小时/128MB 轮转，不覆盖旧文件 |
 
 蜜罐核心 `hp-core` 以 **host-network Docker 容器**运行（`hp-core:2.3`，NET_ADMIN/
@@ -437,7 +437,7 @@ Prometheus 新增 `hp_dyn_backend_enabled`、`hp_dyn_backend_connections` 和 `h
 
 新事件在哈希链中包含 `context`，SQLite 通过自动增加可空列 `events.context_json` 保存同一份摘要。原有事件及哈希无需重写。所有通过 EventBus 发出的事件都会附带分类和可用的结果、方向、长度等元数据。通过 Session 产生的事件还会记录前一事件 ID、相对时间、间隔和收发字节变化。独立导入的真实服务日志不推测会话关系。
 
-- 会话详情显示事件分类、结果分布、首次收发时间、最长间隔、收发次数、结束原因。计数以应用层读写为准，SSH 只统计认证后通道数据。TCP 读取次数不等于网络包数，计数不含 TLS 封装或独立数据连接。
+- 会话详情显示事件分类、结果分布、首次收发时间、最长间隔、收发次数、结束原因。计数以应用层读写为准，SSH 只统计认证后通道数据。TCP 读取次数不等于网络包数，计数不含 TLS 封装，FTP 包含已完成的数据连接收发量。
 - 使用共用 HTTP 处理器的请求会生成关联的 `HTTP_RESULT`，包含状态码、正文长度、截断标记、处理时间和连接复用状态。原始请求 ID 存在 `parent_event_id`。
 - 事件列表增加服务、协议、端口、来源类型和阶段筛选。会话详情按入库顺序每页 250 条，`/api/session` 通过 `next` 和 `after` 翻页。该接口与 `/api/events` 的 `data` 最多预览 4096 个字符，`truncated` 为 1 时应从授权取证流程获取完整内容。原始记录仍可能含敏感信息。
 
@@ -448,7 +448,7 @@ Prometheus 新增 `hp_dyn_backend_enabled`、`hp_dyn_backend_connections` 和 `h
 ```bash
 # 在本机建立 SSH 隧道（替换为实际服务器 IP/用户）
 ssh -N -L 65531:127.0.0.1:65531 -p 65530 root@203.0.113.10
-# 浏览器打开 http://127.0.0.1:65531/?token=<settings.json 中的 token>
+# 浏览器打开 http://127.0.0.1:65531/ ，在登录表单输入 settings.json 的 web.token
 ```
 
 Token 保存在 `/opt/honeypot/config/settings.json`。控制台含总览、会话时间线、事件检索、
@@ -516,8 +516,38 @@ bash /opt/honeypot/uninstall.sh [--purge]
 限流：全局 500 会话、单 IP 100 会话、单 IP 240 连接/分钟、**单 IP+单端口 30 连接/分钟**
 （防止 SSH/FTP 爆破刷爆事件），空闲 180s 回收。被限流的连接按 IP+端口每分钟聚合为
 `PROBE / rate_limited` 事件并带次数，分析器对高次数生成 `connection_flood` 发现。
-事件默认保留期为 0（永久保留，不自动清理），事件队列满时阻塞等待而不丢弃记录；
-PCAP 按小时/128MB 切分但不再覆盖旧文件，因此需要监控磁盘并另行扩容或归档。
+`retention_days=0` 表示不主动清理已保存的证据。队列压力、存储不足、协议限额、服务异常都会造成采集缺口。历史证据不会因触发以下保护而被主动删除。
+
+### 资源预算与过载恢复
+
+以下默认值来自 `config/settings.template.json` 的 `limits`。已有配置会合并缺省字段，修改后重启 hp-core 生效。建议先在隔离环境用实际流量样本测量内存和写入速度。
+
+| 配置 | 默认值 | 触发后的行为 |
+|---|---:|---|
+| `global_sessions` / `per_ip_sessions` | 500 / 100 | 限制活动会话和单个来源的并发数 |
+| `per_ip_rate` / `per_ip_port_rate` | 240 / 30 | 限制每分钟同来源及同来源同端口新会话数 |
+| `rate_keys` | 16384 | 两张限速表各自的键数上限，最小 128。满时拒绝新键，定期回收过期键 |
+| `session_seconds` | 900 | 限制连接寿命，最小 10 秒 |
+| `session_bytes` / `session_events` | 8388608 / 4096 | 收发总量或事件数达到阈值后停止后续交互，可能包含最后一个数据块和结束摘要 |
+| `udp_per_second` | 1500 | 全局 UDP 令牌桶，每秒补充，允许一秒的突发量 |
+| `max_http_body` | 1048576 | 同时检查定长与分块正文。旧值 0 或负数回退到 1 MiB，最大 4 MiB，超限返回 413 |
+| `queue_items` / `queue_bytes` | 8192 / 33554432 | 同时限制条数和估计内存，最小分别为 16 和 65536。任一达到 80% 时暂停新会话，压力下降后恢复 |
+| `min_free_bytes` | 536870912 | 约每秒检查日志和 SQLite 所在分区，任一低于保留量时暂停接入和写入。0 会关闭该项检查 |
+
+- 队列满或单条记录过大时拒绝写入。写入批次出错后暂停约 2 秒。低磁盘或写入故障期间可能丢弃已排队记录。系统不会补录，需同时关注拒绝、丢弃和写入失败计数。队列内存估算不含 SQLite、网络缓存等其他开销。
+- 共享 HTTP 模拟器设置 30 秒读请求期限、32 KiB 请求头、最多 100 个请求头字段和 1024 个分块解析步骤。大于 64 KiB 的正文及分块请求与 SMTP DATA、FTP 上传共用 8 个处理名额。TLS 模拟入口要求 TLS 1.2 或更高版本。透传后端及独立容器还需设置自己的请求限制。
+- SSH 每个监听口最多 24 个工作连接，SFTP 每连接最多 32 个句柄。虚拟文件系统每份最多 2048 个条目、4 MiB 内容、单文件 1 MiB。模拟 Shell 限制命令长度、管道和读写量，grep 和 sed 仅做字面量匹配与替换。超过 64 KiB 的上传保留大小和哈希等信息，跳过同步内容分析。真实容器采集器跳过超过 65536 个字符的日志行。
+- 主机 `hp-pcap.service` 需要同步安装 `scripts/pcap_guard.py`，使用 systemd 环境变量 `HP_PCAP_INTERFACE`（默认 eth0）和 `HP_PCAP_MIN_FREE_BYTES`（默认 1 GiB，最小 128 MiB）。启动前及运行中每半秒检查可用空间，不足即停，由 systemd 每 30 秒重试。轮询无法保证预留空间，建议单独分区、配额及外部归档。容器日志、真实后端、其他主机写入也需独立限额。
+- 核心指标默认绑定 `metrics_host=127.0.0.1`。标准 Docker 安装脚本还会绑定默认 bridge 网关供内置 Prometheus 采集。外部监控需配置专用管理地址和网络访问控制。在后台的「取证 → 系统状态」查看队列估算、暂停状态、丢弃、写入失败和 UDP 限流，指标包括 `hp_storage_low`、`hp_admission_paused`、`hp_events_dropped_total`、`hp_writer_failures_total`、`hp_udp_throttled_total`。更新告警规则后重新加载 Prometheus。
+
+### 管理后台与证据校验
+
+- 保持控制台绑定回环，仅通过管理隧道访问。网页表单使用 8 小时随机会话，最多 128 个，重启或点击退出后失效。每个对端 60 秒内 30 次令牌验证失败后暂时限流，已有有效会话可以继续访问。接口可用 `X-Token` 或 Bearer 请求头。默认禁用 URL 登录，旧集成仅可显式启用 `web.allow_query_login` 使用根路径，URL 有泄漏令牌的风险。
+- HTTPS 反向代理需要保留原始 Host，并启用 `web.secure_cookie`。管理写入检查同源，带正文的 API 请求使用 JSON 对象。每个控制台最多 12 个工作连接，指标端点每个地址最多 4 个。套接字空闲期限 10 秒，总连接期限 90 秒。
+- 通用查询限制结果条数和估计内存。大报告超过 2048 个会话或 16 MiB 累计查询预算会失败，请缩小活动组。下载按块传输。完整性页只校验最近两个日志文件中最多 8 MiB、20000 条记录，页面标出检查范围。签名校验依赖本机公钥，同时核对清单内各文件摘要。历史签名须妥善保留对应公钥。原始日志、抓包和证据包可能含敏感信息，应限制访问、加密归档，禁止挂到访客站点。
+- `HP_ATTACH_DOCKER=0 bash /opt/honeypot/scripts/install-core-container.sh` 可关闭向核心容器挂载 Docker 套接字。此模式会失去动态容器、Docker 日志与部分运维功能。兼容模式默认保留挂载，核心具有高权限，建议放在与生产网络隔离的专用主机中。PCAP 在核心容器内只读。
+
+本地运行 `python tests/test_guards_local.py -v` 可检查限额、恢复、鉴权与校验。测试使用临时目录、模拟数据和回环连接，不启动真实抓包。
 
 ## 十、安全边界
 
@@ -561,7 +591,7 @@ PCAP 按小时/128MB 切分但不再覆盖旧文件，因此需要监控磁盘�
 
 ## 十三、2026-12-15 本地增量与核查边界
 
-- **全量保留**：`retention_days=0` 时事件永久保留、不清理；事件队列满时阻塞写入而不丢事件；命令输出与 IMPACT/EXFILTRATION 命令不再截断；SQL/Redis 查询、NETCONF RPC、MC 面板命令体全量记录。所有 HTTP 请求记录原始方法/目标/查询串/原始头/完整正文（`body_text` 与精确 `body_b64`，`max_http_body=0` 不截断）、WebSocket 握手头与每帧载荷、UDP 完整载荷、MC 握手/登录/Query 原始包、OneBot 完整参数与响应、AI 请求完整 prompt/messages/body；所有基于 Ctx 的 TCP 模拟器还逐块记录完整双向字节流 `raw_stream`（base64）。Lumen 记录完整访问/原始请求/审计/异常堆栈且归档日志不删除，收集器转发完整字段、保留容器日志每一行并从上次启动时间续读，不限流丢弃；证据包包含全部事件/会话与 `credentials_full.json`（完整密码，配合加密凭据库）。凭据仍以 AES-GCM 加密入库，同时原始日志中可能出现提交值。
+- **采集与保留**  在资源预算内保存原始事件。当前版本的限额、超载行为、协议例外及证据访问边界见上文。历史版本的无限正文、阻塞式队列和 URL 登录默认值已更改。
 - **专题模拟器与新增端点**：MC 握手/Query/RCON/Bedrock 及面板路由；QQ OneBot v11 HTTP/WebSocket、v12 本地约定端口 5712 的只读元动作与面板；AI 的 Ollama/OpenAI 兼容/SSE/embedding/向量库/面板模拟，新增 vLLM/OpenAI 路由 `/tokenize`、`/detokenize`、`/pooling`、`/score`、`/rerank`、`/v1/responses`（含可选 SSE）。模型 API 响应中的模型名仍只回显本地固定样例 ID，请求中的真实模型名保留在事件里。
 - **路由**：`hp/dispatcher.py` 在通用动态后端前调用 `hp/sim/http.py:special_app()`，专用端口及共享端口的匹配路径（含上述新增 vLLM 路径）进入模拟器；其余 HTTP 请求仍将完整原前缀回放给真实后端。已有 `port_map` 若占用 6333/7700 等新专题模拟端口，不再优先抢占该模拟器；共享 3000/443 等的非匹配路径维持原后端路由。
 - **Harbor Notes 18089 与合成靶场**：无真实漏洞的发布复核互动场景（`/review` 等）以及合成练习靶场 `/range`、`/range/login`、`/range/ping`、`/range/file`。靶场只匹配合成标记并返回固定假 flag 与假文件内容，不执行真实 SQL/命令/文件操作，所有输入与 POST 请求体保留在 `DECEPTION` 事件与原始 HTTP 事件中。非 GET/HEAD 对未知路径为 405；详见 `real-services/labs/README.md`。

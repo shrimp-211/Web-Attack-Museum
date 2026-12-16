@@ -51,9 +51,15 @@ class VFS:
     def add_dir(self, path: str, mode: str = "755", owner: str = "root", group: str = "root",
                 mtime: float | None = None):
         path = _norm(path)
-        if path != "/":
+        if len(path) > 1024 or path.count("/") > 32:
+            raise ValueError("virtual path limit")
+        if path not in self.entries and len(self.entries) >= 2048:
+            raise ValueError("virtual entry limit")
+        if path != "/" and _parent(path) not in self.entries:
             self.add_dir(_parent(path), mode="755", owner="root", group="root", mtime=mtime)
         if path not in self.entries:
+            if len(self.entries) >= 2048:
+                raise ValueError("virtual entry limit")
             self.entries[path] = {
                 "type": "dir", "mode": mode, "owner": owner, "group": group,
                 "mtime": mtime or time.time() - 86400 * 30, "lure_id": None,
@@ -67,6 +73,7 @@ class VFS:
         self.add_dir(_parent(path), mtime=mtime)
         if isinstance(content, str):
             content = content.encode("utf-8")
+        self._check_write(path, content)
         self.entries[path] = {
             "type": "file", "mode": mode, "owner": owner, "group": group,
             "mtime": mtime or time.time() - 86400 * 13, "content": content,
@@ -91,6 +98,13 @@ class VFS:
             return None
         return e["content"]
 
+    def _check_write(self, path, content):
+        if len(path) > 1024 or path.count("/") > 32 or (path not in self.entries and len(self.entries) >= 2048):
+            raise ValueError("virtual entry limit")
+        if len(content) > 1024*1024 or len(content)+sum(
+                len(e.get("content", b"")) for p, e in list(self.entries.items()) if p != path) > 4*1024*1024:
+            raise ValueError("virtual file quota")
+
     def write(self, path: str, content) -> None:
         path = _norm(path)
         if isinstance(content, str):
@@ -99,10 +113,19 @@ class VFS:
             return
         e = self.entries.get(path)
         if e:
+            self._check_write(path, content)
             e["content"] = content
             e["mtime"] = time.time()
         else:
             self.add_file(path, content)
+
+    def rename(self, src: str, dst: str) -> bool:
+        src, dst = _norm(src), _norm(dst)
+        if (src not in self.entries or "/" in (src, dst)
+                or len(dst) > 1024 or dst.count("/") > 32):
+            return False
+        self.entries[dst] = self.entries.pop(src)
+        return True
 
     def remove(self, path: str) -> bool:
         path = _norm(path)

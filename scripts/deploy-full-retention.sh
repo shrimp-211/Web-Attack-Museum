@@ -28,7 +28,7 @@ s["retention_days"] = 0
 s.setdefault("capture", {})["full"] = True
 s["capture"]["pcap"] = True
 limits = s.setdefault("limits", {})
-limits["max_http_body"] = 0  # 0 = retain complete request bodies
+limits.setdefault("max_http_body", 1048576)
 reserved = {int(p) for p in (s.get("reserved_ports") or [])}
 reserved |= {65530, 65531, 65532, 65533, 8099}
 s["reserved_ports"] = sorted(reserved)

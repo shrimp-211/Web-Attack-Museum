@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import base64
+import bisect
+import os
+import tempfile
+import sys
 import csv
 import html
 import io
@@ -12,6 +16,29 @@ import zipfile
 from pathlib import Path
 
 from .util import now, sha256_hex, canonical
+from .bus import ReadBudgetExceeded
+
+
+class _ReportReader:
+    """Reject a partial archive rather than silently omitting evidence."""
+    def __init__(self, reader):
+        self.reader = reader
+        self.remaining = 16*1024*1024
+        self.deadline = time.monotonic()+30
+
+    def q(self, sql, args=()):
+        if time.monotonic() > self.deadline:
+            raise ReadBudgetExceeded("report deadline")
+        rows = self.reader.q(sql, args)
+        for row in rows:
+            self.remaining -= sys.getsizeof(row)+sum(map(sys.getsizeof, row.values()))
+            if self.remaining < 0:
+                raise ReadBudgetExceeded("report data too large")
+        return rows
+
+    def one(self, sql, args=()):
+        rows = self.q(sql, args)
+        return rows[0] if rows else None
 
 
 def _esc(v) -> str:
@@ -35,6 +62,8 @@ def _pcap_starts(paths) -> list[tuple[float, str]]:
             ts = time.mktime(time.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S"))
         except ValueError:
             continue
+        if len(out) >= 50000:
+            raise ReadBudgetExceeded("pcap index too large")
         out.append((ts, p.name))
     out.sort()
     return out
@@ -61,7 +90,7 @@ def build_report(core, campaign: str | None = None, hours: int = 168) -> Path:
     from . import ai as ai_mod
     from . import signing
 
-    reader = core.reader
+    reader = _ReportReader(core.reader)
     paths = core.paths
     since = now() - hours * 3600
     if campaign:
@@ -87,6 +116,8 @@ def build_report(core, campaign: str | None = None, hours: int = 168) -> Path:
         triggers = reader.q("SELECT * FROM decoy_triggers WHERE ts>? ORDER BY ts", (since,))
         uploads = reader.q("SELECT * FROM uploads WHERE created>? ORDER BY created", (since,))
         cmds = reader.q("SELECT * FROM commands WHERE ts>? ORDER BY ts", (since,))
+    if len(sessions) > 2048:
+        raise ReadBudgetExceeded("too many sessions")
     decoys = reader.q("SELECT * FROM decoys ORDER BY persona_id, path")
     if campaign:
         llm_rows = reader.q(
@@ -140,11 +171,15 @@ def build_report(core, campaign: str | None = None, hours: int = 168) -> Path:
         try:
             graph = campaign_graph(reader, focus)
             diff = behavior_diff(reader, focus)
+        except ReadBudgetExceeded:
+            raise
         except Exception as exc:
             graph = {"error": str(exc)}
     for s in sessions:
         try:
             trees[s["session_id"]] = process_tree(reader, s["session_id"])
+        except ReadBudgetExceeded:
+            raise
         except Exception:
             pass
 
@@ -167,11 +202,8 @@ def build_report(core, campaign: str | None = None, hours: int = 168) -> Path:
     if pcap_index_raw:
         starts = [t for t, _ in pcap_index_raw]
         for s in sessions:
-            idx = 0
-            for i, t in enumerate(starts):
-                if t <= s["started"]:
-                    idx = i
-            pcap_map[s["session_id"]] = [pcap_index_raw[idx][1]] if pcap_index_raw else []
+            idx = bisect.bisect_right(starts, s["started"])-1
+            pcap_map[s["session_id"]] = [pcap_index_raw[idx][1]] if idx >= 0 else []
 
     # AI summary: cached LLM report if present, else offline deterministic
     ai_content = None
@@ -318,7 +350,7 @@ replay/*.cast、pcap_index.json；完整性见 manifest.json + manifest.sig + pu
     ts = time.strftime("%Y%m%d-%H%M%S")
     out_dir = Path(paths.reports)
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"evidence-{ts}.zip"
+    out = out_dir / f"evidence-{ts}-{time.time_ns()}.zip"
     entries: dict[str, bytes] = {
         "report.html": doc.encode(),
         "events.jsonl": ("\n".join(json.dumps(e, ensure_ascii=False) for e in events) + "\n").encode(),
@@ -369,13 +401,16 @@ replay/*.cast、pcap_index.json；完整性见 manifest.json + manifest.sig + pu
     except Exception as exc:
         entries["signature.json"] = json.dumps({"algorithm": "none", "error": str(exc)[:200]},
                                                indent=1).encode()
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        for name, data in entries.items():
-            z.writestr(name, data)
-        z.writestr("manifest.json", json.dumps(manifest, indent=1).encode())
+    if sum(map(len, entries.values())) > 120*1024**2:
+        raise ReadBudgetExceeded("archive too large")
+    # Keep incomplete archives out of the download list, even when a write fails.
+    fd, tmp = tempfile.mkstemp(dir=out_dir, prefix=".partial-")
     try:
-        import os
-        os.chmod(out, 0o600)
-    except OSError:
-        pass
+        with os.fdopen(fd, "wb") as fh, zipfile.ZipFile(fh, "w", zipfile.ZIP_DEFLATED) as z:
+            for name, data in entries.items():
+                z.writestr(name, data)
+            z.writestr("manifest.json", json.dumps(manifest, indent=1).encode())
+        os.replace(tmp, out)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
     return out

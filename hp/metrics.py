@@ -10,7 +10,9 @@ import socket
 import subprocess
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+
+from .guards import BoundedHTTPServer
 
 log = logging.getLogger("hp.metrics")
 
@@ -61,6 +63,10 @@ class MetricsServer(threading.Thread):
         self.port = int(core.settings.get("metrics_port", 9101))
         self.stop_event = threading.Event()
         self.httpd = None
+        self.bridge = None
+        self._render_lock = threading.Lock()
+        self._refresh_after = 0.0
+        self._snapshot = b""
         self.started_at = time.time()
         self.docker_stats: dict[str, dict] = {}
         self._docker_lock = threading.Lock()
@@ -69,8 +75,16 @@ class MetricsServer(threading.Thread):
     def run(self):
         handler = self._handler()
         try:
-            self.httpd = ThreadingHTTPServer(("0.0.0.0", self.port), handler)
-            self.httpd.daemon_threads = True
+            host = self.core.settings.get("metrics_host", "127.0.0.1")
+            self.httpd = BoundedHTTPServer((host, self.port), handler, workers=4)
+            # The packaged Prometheus uses Docker's host-gateway alias.
+            gateway = os.environ.get("HP_METRICS_BRIDGE")
+            if host == "127.0.0.1" and gateway and gateway not in ("0.0.0.0", host):
+                try:
+                    self.bridge = BoundedHTTPServer((gateway, self.port), handler, workers=4)
+                    threading.Thread(target=self.bridge.serve_forever, daemon=True).start()
+                except OSError as exc:
+                    log.warning("metrics bridge disabled: %s", exc)
             self._docker_thread.start()
             self.httpd.serve_forever(poll_interval=1.0)
         except Exception as exc:
@@ -78,8 +92,10 @@ class MetricsServer(threading.Thread):
 
     def stop(self):
         self.stop_event.set()
-        if self.httpd:
-            self.httpd.shutdown()
+        for server in (self.httpd, self.bridge):
+            if server:
+                server.shutdown()
+                server.server_close()
 
     def _docker_loop(self):
         while not self.stop_event.is_set():
@@ -114,7 +130,11 @@ class MetricsServer(threading.Thread):
                     self.send_response(404)
                     self.end_headers()
                     return
-                body = server.render().encode()
+                with server._render_lock:
+                    if time.monotonic() >= server._refresh_after:
+                        server._snapshot = server.render().encode()
+                        server._refresh_after = time.monotonic()+5
+                    body = server._snapshot
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; version=0.0.4")
                 self.send_header("Content-Length", str(len(body)))
@@ -149,6 +169,11 @@ class MetricsServer(threading.Thread):
         add("hp_sessions_rejected", sessions.get("rejected", 0))
         add("hp_events_total", counts.get("events_total", 0))
         add("hp_events_queue", core.bus.q.qsize())
+        add("hp_queue_estimated_bytes", core.bus.q.bytes_used)
+        add("hp_storage_low", int(core.bus.disk_low()))
+        add("hp_admission_paused", int(core.bus.pressured))
+        add("hp_writer_failures_total", core.bus.failures)
+        add("hp_udp_throttled_total", getattr(getattr(core.dispatcher, "_udp", None), "throttled", 0))
         add("hp_events_written_total", core.bus.written)
         add("hp_events_dropped_total", core.bus.dropped)
         add("hp_credentials_total", counts.get("creds_total", 0))

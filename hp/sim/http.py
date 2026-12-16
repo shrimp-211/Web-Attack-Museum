@@ -1,6 +1,7 @@
 """HTTP/HTTPS simulator: branded fake apps, login capture, decoy files, webshell."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -12,6 +13,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from .. import mc_activity
 from ..event_context import METHODS
+from ..guards import BODY_SLOTS as _BODY_SLOTS, busy, http_limit
 from ..persona import VFS
 from ..util import b64d, rand_id, sha256_hex, sanitize_filename
 from . import apps, v3apps, v3site
@@ -83,6 +85,8 @@ def _parse_multipart(body: bytes, content_type: str):
     if not m:
         return {}, []
     boundary = m.group(1).strip('"').encode()
+    if not 1 <= len(boundary) <= 128 or body.count(b"--"+boundary) > 65:
+        return {}, []
     fields, files = {}, []
     for part in body.split(b"--" + boundary):
         if b"\r\n\r\n" not in part:
@@ -126,71 +130,97 @@ def _emit_raw_http(ctx: Ctx, app: str, req: dict):
     })
 
 
+class RequestError(Exception):
+    def __init__(self, code=400):
+        self.code = code
+
+
+
+def _release_body(ctx):
+    if getattr(ctx, "body_slot", False):
+        ctx.body_slot = False
+        _BODY_SLOTS.release()
+
+
 async def _read_request(ctx: Ctx):
     line = await ctx.readline(limit=MAX_HEADER)
     if not line:
         return None
-    try:
-        parts = line.decode("utf-8", "replace").split()
-        if len(parts) < 3:
-            return None
-        method, target = parts[0].upper(), parts[1]
-        raw_target = line.split(None, 2)[1].decode("latin-1")
-    except Exception:
-        return None
-    headers = {}
-    raw_headers = []
-    total = 0
+    parts = line.split()
+    if (len(parts) != 3 or parts[2] not in (b"HTTP/1.0", b"HTTP/1.1")
+            or not re.fullmatch(rb"[a-zA-Z_-]{1,32}", parts[0])):
+        raise RequestError()
+    method = parts[0].decode().upper()
+    target = parts[1].decode("utf-8", "replace")
+    raw_target = parts[1].decode("latin-1")
+    headers, raw_headers = {}, []
+    total = len(line)
     while True:
         hl = await ctx.readline(limit=MAX_HEADER)
-        total += len(hl)
-        if total > MAX_HEADER:
-            return None
+        if not ctx.line_complete:
+            raise RequestError()
+        total += len(hl)+2
+        if total > MAX_HEADER or len(raw_headers) > 100:
+            raise RequestError(431)
         if not hl:
             break
         raw_headers.append(hl.decode("latin-1"))
-        try:
-            k, v = hl.decode("utf-8", "replace").split(":", 1)
-        except ValueError:
-            continue
-        key = k.strip().lower()
-        headers[key] = (headers[key] + ", " + v.strip()) if key in headers else v.strip()
+        k, sep, v = hl.partition(b":")
+        if not sep or not re.fullmatch(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+", k):
+            raise RequestError()
+        key = k.decode().lower()
+        value = v.decode("utf-8", "replace").strip()
+        if key in ("content-length", "transfer-encoding", "host") and key in headers:
+            raise RequestError()
+        headers[key] = (headers[key]+", "+value) if key in headers else value
+    length, enc = headers.get("content-length"), headers.get("transfer-encoding")
+    if enc is not None and (enc.lower() != "chunked" or length is not None):
+        raise RequestError()
+    if length is not None and not re.fullmatch("[0-9]{1,10}", length):
+        raise RequestError()
+    size, limit = int(length or 0), http_limit(ctx.limits)
+    if size > limit:
+        raise RequestError(413)
+    if size > 65536 or enc:
+        if not _BODY_SLOTS.acquire(blocking=False):
+            raise RequestError(503)
+        ctx.body_slot = True
     if headers.get("expect", "").lower() == "100-continue":
         await ctx.send(b"HTTP/1.1 100 Continue\r\n\r\n")
-    body = b""
-    clen = headers.get("content-length")
-    raw_limit = int(ctx.limits.get("max_http_body", 0) or 0)
-    limit = raw_limit if raw_limit > 0 else None
-    if clen and clen.isdigit():
-        n = int(clen) if limit is None else min(int(clen), limit)
-        body = await ctx.read_exact(n, timeout=20)
-    elif headers.get("transfer-encoding", "").lower() == "chunked":
-        while True:
-            size_line = await ctx.readline()
-            try:
-                size = int(size_line.split(b";")[0], 16)
-            except ValueError:
+    if enc:
+        buf = bytearray()
+        for _ in range(1024):
+            token = (await ctx.readline(limit=256)).partition(b";")[0]
+            if not re.fullmatch(rb"[0-9A-Fa-f]{1,8}", token):
+                raise RequestError()
+            n = int(token, 16)
+            if n+len(buf) > limit:
+                raise RequestError(413)
+            if not n:
+                if await ctx.read_exact(2) != b"\r\n":
+                    raise RequestError()
                 break
-            if size == 0:
-                await ctx.readline()
-                break
-            body += await ctx.read_exact(size if limit is None else min(size, limit))
-            await ctx.readline()
-            if limit is not None and len(body) >= limit:
-                break
+            chunk = await ctx.read_exact(n+2)
+            if len(chunk) != n+2 or not chunk.endswith(b"\r\n"):
+                raise RequestError()
+            buf.extend(chunk[:-2])
+        else:
+            raise RequestError(413)
+        body = bytes(buf)
+    else:
+        body = await ctx.read_exact(size, timeout=20)
+        if len(body) != size:
+            raise RequestError()
     try:
         reqpath, query = request_target(target)
+        fields = parse_qs(query, keep_blank_values=True, max_num_fields=256)
     except ValueError:
-        return None
-    target_path = reqpath + ("?" + query if query else "")
-    req = {
-        "method": method, "target": target_path, "path": reqpath,
-        "raw_target": raw_target, "query": parse_qs(query, keep_blank_values=True),
-        "headers": headers, "raw_headers": raw_headers,
-        "body": body, "host": headers.get("host", ""),
-        "body_truncated": bool(limit is not None and clen and clen.isdigit() and int(clen) > limit),
+        raise RequestError() from None
+    return {
+        "method": method, "target": reqpath+("?"+query if query else ""), "path": reqpath,
+        "raw_target": raw_target, "query": fields, "headers": headers, "raw_headers": raw_headers,
+        "body": body, "host": headers.get("host", ""), "body_truncated": False,
     }
-    return req
 
 
 def _extract_creds(req) -> list[tuple[str, str, str]]:
@@ -225,7 +255,7 @@ def _extract_creds(req) -> list[tuple[str, str, str]]:
         fields = {k.lower(): v for k, v in f.items()}
     else:
         try:
-            parsed = parse_qs(req["body"].decode("utf-8", "replace"), keep_blank_values=True)
+            parsed = parse_qs(req["body"].decode("utf-8", "replace"), keep_blank_values=True, max_num_fields=512)
             fields = {k.lower(): v[0] for k, v in parsed.items()}
         except Exception:
             pass
@@ -253,6 +283,9 @@ def _extract_creds(req) -> list[tuple[str, str, str]]:
 
 
 async def _store_upload(ctx: Ctx, filename: str, data: bytes, extra: dict | None = None) -> dict:
+    if busy(ctx.core):
+        ctx.closed = True
+        return {}
     filename = sanitize_filename(filename)
     sha = sha256_hex(data)
     uid = rand_id("upl_", 16)
@@ -339,7 +372,8 @@ async def _send(ctx: Ctx, status: int, ctype: str, body, headers: dict | None = 
         ctype += "; charset=utf-8"
     reasons = {101: "Switching Protocols", 204: "No Content", 200: "OK", 201: "Created", 302: "Found", 400: "Bad Request",
                401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
-               405: "Method Not Allowed", 422: "Unprocessable Content",
+               405: "Method Not Allowed", 408: "Request Timeout", 413: "Content Too Large",
+               431: "Request Header Fields Too Large", 422: "Unprocessable Content",
                500: "Internal Server Error", 503: "Service Unavailable"}
     hdrs = {
         "Server": ctx.persona.http_server,
@@ -406,7 +440,7 @@ async def _handle_webshell(ctx: Ctx, req) -> bool:
             break
     if not cmd and req["body"]:
         try:
-            fields = {k: v[0] for k, v in parse_qs(req["body"].decode("utf-8", "replace")).items()}
+            fields = {k: v[0] for k, v in parse_qs(req["body"].decode("utf-8", "replace"), max_num_fields=512).items()}
             cmd = fields.get("cmd") or fields.get("command") or ""
         except Exception:
             pass
@@ -502,7 +536,7 @@ async def _handle_api(ctx: Ctx, app: str, req) -> bool:
             user = p.rsplit("/", 1)[-1]
             fields = {k: v[0] for k, v in req["query"].items()}
             try:
-                fields.update({k: v[0] for k, v in parse_qs(req["body"].decode()).items()})
+                fields.update({k: v[0] for k, v in parse_qs(req["body"].decode(), max_num_fields=512).items()})
             except Exception:
                 pass
             pw = fields.get("password", "")
@@ -638,7 +672,7 @@ async def _handle_api(ctx: Ctx, app: str, req) -> bool:
             return True
         if p in ("/identity/connect/token", "/identity/connect/token/"):
             try:
-                fields = {k: v[0] for k, v in parse_qs(req["body"].decode()).items()}
+                fields = {k: v[0] for k, v in parse_qs(req["body"].decode(), max_num_fields=512).items()}
             except Exception:
                 fields = {}
             u, pw = fields.get("username", ""), fields.get("password", "")
@@ -656,7 +690,7 @@ async def _handle_api(ctx: Ctx, app: str, req) -> bool:
             return True
         if p in ("/api2/json/access/ticket",):
             try:
-                fields = {k: v[0] for k, v in parse_qs(req["body"].decode()).items()}
+                fields = {k: v[0] for k, v in parse_qs(req["body"].decode(), max_num_fields=512).items()}
             except Exception:
                 fields = {}
             if not ctx.session.login(fields.get("username", ""), fields.get("password", ""),
@@ -685,9 +719,11 @@ def _issue_web_token(ctx: Ctx, app: str) -> str:
         store = {}
         ctx.core._web_tokens = store
     now = time.time()
-    if len(store) > 512:
-        for k in [k for k, v in store.items() if v[1] <= now]:
-            store.pop(k, None)
+    while store:
+        key = next(iter(store))
+        if len(store) < 512 and store[key][1] > now:
+            break
+        store.pop(key)
     tok = secrets.token_urlsafe(24)
     store[tok] = (app, now + 3600)
     return tok
@@ -839,6 +875,13 @@ def special_app(port: int, path: str) -> str | None:
 
 
 async def http_handler(ctx: Ctx):
+    try:
+        await _http_loop(ctx)
+    finally:
+        _release_body(ctx)
+
+
+async def _http_loop(ctx: Ctx):
     app = ctx.persona.app_for(ctx.dest_port)
     # path-prefix apps (e.g. /gitea on port 80)
     prefix_apps = []
@@ -849,7 +892,16 @@ async def http_handler(ctx: Ctx):
     prefix_apps.sort(key=lambda x: -len(x[0]))
     requests = 0
     while not ctx.closed and requests < 200:
-        req = await _read_request(ctx)
+        _release_body(ctx)
+        req = None
+        try:
+            req = await asyncio.wait_for(_read_request(ctx), 30)
+        except (RequestError, asyncio.TimeoutError) as exc:
+            status = getattr(exc, "code", 408)
+            ctx.session.emit("ERROR", {"detail": "http_request_rejected", "status": status})
+            ctx.http_close = True
+            await _send(ctx, status, "text/plain", "Request rejected")
+            return
         if req is None:
             break
         requests += 1

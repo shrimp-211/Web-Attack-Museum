@@ -117,7 +117,7 @@ class CredStore:
                 meta: dict | None = None) -> dict | None:
         password = password or ""
         username = username or ""
-        if not username and not password:
+        if getattr(self.bus, "pressured", False) is True or not (username or password):
             return None
         cid = rand_id("crd_", 20)
         fp = hmac_hex(self._hmac_key, password.encode()) if password else None

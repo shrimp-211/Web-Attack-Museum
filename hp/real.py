@@ -128,9 +128,15 @@ class RealServiceCollector(threading.Thread):
 
     def _pump(self, name: str, proc: subprocess.Popen):
         try:
-            for line in proc.stdout:
-                if self.stop_event.is_set():
+            while not self.stop_event.is_set():
+                line = proc.stdout.readline(65537)
+                if not line:
                     break
+                if len(line) > 65536:
+                    while line and not line.endswith("\n") and not self.stop_event.is_set():
+                        line = proc.stdout.readline(65537)
+                    self.core.bus.dropped += 1
+                    continue
                 self._handle(name, line)
         except Exception:
             pass
@@ -237,8 +243,7 @@ class RealServiceCollector(threading.Thread):
                           "success": data.get("success")})
             except Exception:
                 pass
-        # Full retention: no per-container rate cap or event dropping. The
-        # event bus applies backpressure when its writer queue is very large.
+        # Admission and storage budgets are shared with simulated events.
         try:
             self.core.bus.emit({
                 "event_id": event_id(), "ts": t, "ts_iso": iso(t),

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import fnmatch
 import hashlib
 import re
 import shlex
@@ -59,6 +60,7 @@ class VirtualShell:
         self.history: list[str] = []
         self.accesses: list[dict] = []
         self.depth = 0
+        self.read_budget = 262144
 
     # ---- presentation ----------------------------------------------------
     def prompt(self) -> str:
@@ -112,6 +114,10 @@ class VirtualShell:
         e = self.fs.entries.get(p)
         if not e or e["type"] != "file":
             return None
+        self.read_budget -= len(e.get("content", b""))
+        if self.read_budget < 0:
+            raise ValueError("read limit")
+        del self.accesses[:-255]
         self.accesses.append({"path": p, "action": "read", "lure_id": e.get("lure_id"),
                               "size": len(e.get("content", b"")),
                               "sha256": sha256_hex(e.get("content", b""))})
@@ -128,6 +134,11 @@ class VirtualShell:
         line = line.strip()
         if not line:
             return ""
+        if len(line) > 8192 or line.count("|")+line.count(";")+line.count("&&") > 32:
+            return "shell: command limit\n"
+        if not self.depth:
+            self.read_budget = 262144
+        del self.history[:-63]
         self.history.append(line)
         if self.depth > 3:
             return "bash: maximum nested depth exceeded"
@@ -168,7 +179,11 @@ class VirtualShell:
             return ""
         cmd = toks[0]
         args = toks[1:]
+        if len(args) > 64 or len(stdin) > 65536:
+            return "shell: argument limit\n"
         text = self._dispatch(cmd, args, stdin)
+        if len(text) > 65536:
+            return "shell: output limit\n"
         if out_target:
             p = self.resolve(out_target)
             if append and self.fs.isfile(p):
@@ -237,6 +252,8 @@ class VirtualShell:
         paths = [self.resolve(t) for t in targets] or [self.cwd]
         out = []
         for p in paths:
+            if len(out) > 2048:
+                return "ls: output limit\n"
             if self.fs.isfile(p):
                 e = self.fs.entries[p]
                 out.append(self._entry_line(p.rsplit("/", 1)[-1], e, long))
@@ -343,12 +360,9 @@ class VirtualShell:
 
     def _grep(self, text, pattern, icase):
         out = []
-        try:
-            rx = re.compile(pattern, re.I if icase else 0)
-        except re.error:
-            rx = re.compile(re.escape(pattern), re.I if icase else 0)
+        needle = pattern.casefold() if icase else pattern
         for ln in text.splitlines():
-            if rx.search(ln):
+            if needle in (ln.casefold() if icase else ln):
                 out.append(ln)
         return out
 
@@ -369,7 +383,7 @@ class VirtualShell:
         root = self.resolve(start)
         out = []
         for p, e in self.fs.walk(root):
-            if name_pat and not re.search(re.escape(name_pat).replace(r"\*", ".*").replace(r"\?", "."), p.rsplit("/", 1)[-1]):
+            if name_pat and not fnmatch.fnmatchcase(p.rsplit("/", 1)[-1], name_pat):
                 continue
             if ftype == "f" and e["type"] != "file":
                 continue
@@ -628,7 +642,8 @@ class VirtualShell:
         for a in args:
             if "=" in a:
                 k, v = a.split("=", 1)
-                self.env[k] = v.strip('"')
+                if (k in self.env or len(self.env) < 128) and len(k) <= 128 and len(v) <= 1024:
+                    self.env[k] = v.strip('"')
         return ""
 
     def cmd_history(self, args, stdin):
@@ -987,7 +1002,8 @@ class VirtualShell:
             return f"mv: cannot stat '{files[0]}': No such file or directory\n"
         if self.fs.isdir(dst):
             dst = dst.rstrip("/") + "/" + src.rsplit("/", 1)[-1]
-        self.fs.entries[dst] = self.fs.entries.pop(src)
+        if not self.fs.rename(src, dst):
+            return "mv: invalid destination\n"
         return ""
 
     def cmd_ln(self, args, stdin):
@@ -1106,10 +1122,10 @@ class VirtualShell:
             return text
         m = re.match(r"s(.)(.*?)\1(.*?)\1(.*)", expr)
         if m:
-            try:
-                text = re.sub(m.group(2), m.group(3), text, flags=re.M)
-            except re.error:
-                pass
+            old, new = m.group(2), m.group(3)
+            if not old or len(text)+text.count(old)*(len(new)-len(old)) > 65536:
+                return "sed: substitution limit\n"
+            text = text.replace(old, new)
         if inplace and files:
             self.fs.write(self.resolve(files[0]), text.encode())
         return text
@@ -1134,7 +1150,9 @@ class VirtualShell:
         text = self._text(files[0]) if files else stdin
         if text is None:
             return f"awk: cannot open {files[0]} (No such file or directory)\n"
-        out = []
+        if len(prog or "") > 256 or (prog or "").count(",") > 16:
+            return "awk: expression limit\n"
+        out, remaining = [], 65536
         for line in text.splitlines():
             fields = line.split(delim) if delim else line.split()
             if prog and "print" in prog:
@@ -1149,6 +1167,9 @@ class VirtualShell:
                         parts.append(fields[idx] if 0 <= idx < len(fields) else "")
                     else:
                         parts.append(e.strip("\"'"))
+                remaining -= sum(map(len, parts))+len(parts)
+                if remaining < 0:
+                    return "awk: output limit\n"
                 out.append(" ".join(parts))
             else:
                 out.append(line)
@@ -1181,13 +1202,21 @@ class VirtualShell:
                 lo, hi = part.split("-", 1)
                 lo = int(lo) if lo else 1
                 hi = int(hi) if hi else 99
+                if lo < 1 or hi < lo or hi > 4096 or hi-lo+1+len(idxs) > 256:
+                    return "cut: field limit\n"
                 idxs.extend(range(lo - 1, hi))
             else:
                 idxs.append(int(part) - 1)
-        out = []
+        if len(idxs) > 256 or len(delim) > 16:
+            return "cut: field limit\n"
+        out, remaining = [], 65536
         for line in text.splitlines():
             parts = line.split(delim)
-            out.append(delim.join(parts[j] for j in idxs if 0 <= j < len(parts)))
+            chosen = [parts[j] for j in idxs if 0 <= j < len(parts)]
+            remaining -= sum(map(len, chosen)) + len(chosen)*len(delim) + 1
+            if remaining < 0:
+                return "cut: output limit\n"
+            out.append(delim.join(chosen))
         return "\n".join(out) + ("\n" if out else "")
 
     def cmd_tr(self, args, stdin):

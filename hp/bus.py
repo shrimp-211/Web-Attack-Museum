@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import os
 import queue
+import shutil
+import sys
 import sqlite3
 import threading
 import time
@@ -232,12 +234,53 @@ CREATE TABLE IF NOT EXISTS llm_cache (
 """
 
 
+def _weight(value, depth=0):
+    """Conservative estimate for the built-in, acyclic event payloads."""
+    size = sys.getsizeof(value)
+    if depth >= 12:
+        return size
+    if isinstance(value, dict):
+        return size + sum(sys.getsizeof(k)+_weight(v, depth+1) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return size + sum(_weight(v, depth+1) for v in value)
+    return size
+
+
+class BudgetQueue(queue.Queue):
+    def __init__(self, count, capacity):
+        super().__init__(maxsize=count)
+        self.capacity = capacity
+        self.bytes_used = 0
+
+    def offer(self, item):
+        size = _weight(item)
+        with self.not_full:
+            if self._qsize() >= self.maxsize or size+self.bytes_used > self.capacity:
+                return False
+            self._put((size, item))
+            self.bytes_used += size
+            self.not_empty.notify()
+            return True
+
+    def _get(self):
+        size, item = super()._get()
+        self.bytes_used -= size
+        return item
+
+
 class EventBus:
-    def __init__(self, db_path: Path, events_dir: Path, retention_days: int = 30):
+    def __init__(self, db_path: Path, events_dir: Path, retention_days: int = 30, *, limits=None):
         self.db_path = Path(db_path)
         self.events_dir = Path(events_dir)
         self.retention_days = retention_days
-        self.q: queue.Queue = queue.Queue(maxsize=200000)
+        limits = limits or {}
+        self.q = BudgetQueue(max(16, int(limits.get("queue_items", 8192))),
+                             max(65536, int(limits.get("queue_bytes", 33554432))))
+        self.reserve = max(0, int(limits.get("min_free_bytes", 536870912)))
+        self.low_disk = False
+        self.failures = 0
+        self._check_after = 0.0
+        self._pause_until = 0.0
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._db: sqlite3.Connection | None = None
@@ -285,11 +328,19 @@ class EventBus:
                     fh.seek(0, os.SEEK_END)
                     size = fh.tell()
                     back = min(size, 65536)
+                    while back < min(size, self.q.capacity):
+                        fh.seek(size-back)
+                        if b"\n" in fh.read(back).rstrip(b"\n"):
+                            break
+                        back = min(size, self.q.capacity, back*2)
                     fh.seek(size - back)
                     chunk = fh.read().decode("utf-8", "ignore").strip().splitlines()
                 for line in reversed(chunk):
                     if line.strip():
-                        obj = json.loads(line)
+                        try:
+                            obj = json.loads(line)
+                        except ValueError:
+                            continue
                         return obj.get("hash", self._last_hash)
             except Exception:
                 continue
@@ -307,20 +358,29 @@ class EventBus:
         self._journal_day = day
 
     # ---- produce ---------------------------------------------------------
+    def disk_low(self):
+        t = time.monotonic()
+        if t >= self._check_after and self.reserve:
+            self._check_after = t+1
+            try:
+                self.low_disk = min(shutil.disk_usage(p).free for p in (self.events_dir, self.db_path.parent)) < self.reserve
+            except OSError:
+                self.low_disk = True
+        return self.low_disk
+
+    @property
+    def pressured(self):
+        return (self._stop.is_set() or self.disk_low() or time.monotonic() < self._pause_until
+                or self.q.bytes_used >= self.q.capacity*0.8 or self.q.qsize() >= self.q.maxsize*0.8
+                or self._thread is not None and not self._thread.is_alive())
+
     def submit(self, item: dict):
-        # Preserve every record. Backpressure (waiting for the writer) is
-        # preferable to silently discarding evidence under burst traffic.
-        try:
-            self.q.put_nowait(item)
-            return
-        except queue.Full:
-            while not self._stop.is_set():
-                try:
-                    self.q.put(item, timeout=0.5)
-                    return
-                except queue.Full:
-                    continue
-        self.dropped += 1
+        # Never wait on disk or a stalled consumer while holding the session lock.
+        if (self._stop.is_set() or self.disk_low() or time.monotonic() < self._pause_until
+                or not self.q.offer(item)):
+            self.dropped += 1
+            return False
+        return True
 
     def emit(self, event: dict) -> str:
         if "context" not in event:
@@ -375,26 +435,35 @@ class EventBus:
     def _writer_loop(self):
         assert self._db is not None
         db = self._db
-        while not self._stop.is_set():
+        while not self._stop.is_set() or not self.q.empty():
             batch = []
             try:
                 item = self.q.get(timeout=0.5)
                 batch.append(item)
             except queue.Empty:
-                db.commit()
                 continue
             drain_deadline = time.time() + 0.2
-            while len(batch) < 500 and time.time() < drain_deadline:
+            batch_bytes = 0
+            while len(batch) < 256 and time.time() < drain_deadline:
+                batch_bytes += _weight(batch[-1])
+                if batch_bytes >= 2*1024*1024:
+                    break
                 try:
                     batch.append(self.q.get_nowait())
                 except queue.Empty:
                     break
+            if self.disk_low() or time.monotonic() < self._pause_until:
+                self.dropped += len(batch)
+                continue
             try:
                 self._apply_batch(db, batch)
                 db.commit()
                 if self._journal:
                     self._journal.flush()
             except Exception as exc:  # never let one bad row kill the writer
+                self.failures += 1
+                self.dropped += len(batch)
+                self._pause_until = time.monotonic()+2
                 try:
                     db.rollback()
                 except Exception:
@@ -404,16 +473,6 @@ class EventBus:
                         fh.write(f"{time.time()} batch error: {exc}\n")
                 except Exception:
                     pass
-        # final drain
-        try:
-            while True:
-                item = self.q.get_nowait()
-                self._apply_batch(db, [item])
-        except queue.Empty:
-            pass
-        db.commit()
-        if self._journal:
-            self._journal.flush()
 
     def _apply_batch(self, db: sqlite3.Connection, batch: list[dict]):
         event_rows = []
@@ -426,11 +485,11 @@ class EventBus:
                     prev = self._last_hash
                     digest = sha256_hex(prev.encode() + canonical(body))
                     evt["evidence_hash"] = digest
-                    self._last_hash = digest
                     self._open_journal(evt["ts"])
                     line = json.dumps({"prev_hash": prev, "hash": digest, "event": evt},
                                       ensure_ascii=False, separators=(",", ":"))
                     self._journal.write((line + "\n").encode("utf-8"))
+                    self._last_hash = digest
                 event_rows.append((
                     evt["event_id"], evt["ts"], evt.get("ts_iso"), evt.get("session_id"),
                     evt.get("campaign_id"), evt.get("source_ip"), evt.get("source_port"),
@@ -569,6 +628,10 @@ class EventBus:
             pass
 
 
+class ReadBudgetExceeded(sqlite3.OperationalError):
+    """A complete result set would exceed the in-memory query budget."""
+
+
 class Reader:
     """Read-only query helpers used by the web console / analyzer."""
 
@@ -578,12 +641,21 @@ class Reader:
     def conn(self) -> sqlite3.Connection:
         c = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=10)
         c.row_factory = sqlite3.Row
+        deadline = time.monotonic()+10
+        c.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
         return c
 
     def q(self, sql: str, args: tuple = ()) -> list[dict]:
         c = self.conn()
         try:
-            return [dict(r) for r in c.execute(sql, args).fetchall()]
+            rows, remaining = [], 16*1024*1024
+            for row in c.execute(sql, args):
+                record = dict(row)
+                remaining -= sys.getsizeof(record) + sum(map(sys.getsizeof, row))
+                if remaining < 0 or len(rows) >= 50000:
+                    raise ReadBudgetExceeded("query too large")
+                rows.append(record)
+            return rows
         finally:
             c.close()
 
@@ -618,7 +690,7 @@ class Reader:
                 "by_type": [dict(r) for r in c.execute(
                     "SELECT event_type, COUNT(*) n FROM events GROUP BY event_type ORDER BY n DESC LIMIT 14")],
                 "recent": [dict(r) for r in c.execute(
-                    "SELECT event_id,ts,source_ip,dest_port,service_id,event_type,persona_id,session_id,data FROM events ORDER BY ts DESC LIMIT 20")],
+                    "SELECT event_id,ts,source_ip,dest_port,service_id,event_type,persona_id,session_id,substr(data,1,1800) AS data FROM events ORDER BY ts DESC LIMIT 20")],
             }
             return out
         finally:

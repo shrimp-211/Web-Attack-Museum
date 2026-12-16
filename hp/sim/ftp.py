@@ -5,6 +5,7 @@ import asyncio
 import os
 import time
 
+from ..guards import BODY_SLOTS, busy
 from ..util import rand_id, sanitize_filename, sha256_hex
 from .base import Ctx
 
@@ -36,6 +37,7 @@ class FTPSession:
 
     # ---- data channels ---------------------------------------------------
     async def open_pasv(self) -> int:
+        await self.close_data()
         lo, hi = (self.ctx.settings.get("ftp_pasv_ports") or [50000, 50100])[:2]
         loop = asyncio.get_running_loop()
         for port in range(int(lo), int(hi)):
@@ -43,7 +45,8 @@ class FTPSession:
                 fut = loop.create_future()
 
                 async def on_client(r, w, fut=fut):
-                    if not fut.done():
+                    peer = w.get_extra_info("peername")
+                    if peer and peer[0] == self.ctx.session.source_ip and not fut.done():
                         fut.set_result((r, w))
                     else:
                         w.close()
@@ -57,9 +60,11 @@ class FTPSession:
         raise OSError("no free pasv port")
 
     async def wait_data(self, timeout=20.0):
+        if self.pasv_future is None:
+            return None, None
         try:
             return await asyncio.wait_for(self.pasv_future, timeout)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
+        except asyncio.TimeoutError:
             return None, None
 
     async def close_data(self):
@@ -70,7 +75,12 @@ class FTPSession:
             except Exception:
                 pass
             self.pasv_server = None
-        self.pasv_future = None
+        fut, self.pasv_future = self.pasv_future, None
+        if fut is not None:
+            if not fut.done():
+                fut.cancel()
+            elif not fut.cancelled():
+                fut.result()[1].close()
 
     async def send_data(self, data: bytes):
         r, w = await self.wait_data()
@@ -80,7 +90,8 @@ class FTPSession:
             return False
         try:
             w.write(data)
-            await w.drain()
+            await asyncio.wait_for(w.drain(), 10)
+            self.ctx.session.add_bytes(outb=len(data))
         except Exception:
             pass
         w.close()
@@ -93,8 +104,13 @@ class FTPSession:
             await self.close_data()
             return b""
         try:
-            data = await asyncio.wait_for(r.read(8 * 1024 * 1024), 20)
-        except asyncio.TimeoutError:
+            data = await asyncio.wait_for(r.readexactly(1024*1024+1), 20)
+            self.ctx.session.add_bytes(inb=len(data))
+            data = b""
+        except asyncio.IncompleteReadError as exc:
+            data = exc.partial
+            self.ctx.session.add_bytes(inb=len(data))
+        except (asyncio.TimeoutError, OSError):
             data = b""
         try:
             w.close()
@@ -196,23 +212,30 @@ class FTPSession:
             if await self.send_data(data):
                 await self.reply("226 Transfer complete.")
         elif cmd in ("STOR", "APPE"):
-            filename = sanitize_filename(arg)
-            await self.reply("150 Ok to send data.")
-            data = await self.recv_data()
-            if not data:
-                await self.reply("426 Transfer aborted.")
+            if not BODY_SLOTS.acquire(blocking=False):
+                await self.close_data()
+                await self.reply("452 Insufficient resources")
                 return True
-            sha = sha256_hex(data)
-            uid = rand_id("upl_", 16)
-            dest = ctx.core.paths.quarantine / f"{uid}.bin"
             try:
-                dest.write_bytes(data)
-                os.chmod(dest, 0o600)
-            except Exception:
-                pass
-            ctx.session.upload(filename, data, sha, str(dest), {"via": "ftp"})
-            fs.write(_resolve(self.cwd, filename), data)
-            await self.reply("226 Transfer complete.")
+                filename = sanitize_filename(arg)
+                await self.reply("150 Ok to send data.")
+                data = await self.recv_data()
+                if not data or busy(ctx.core) or getattr(ctx.session, "exhausted", False) is True:
+                    await self.reply("426 Transfer aborted.")
+                    return True
+                sha = sha256_hex(data)
+                uid = rand_id("upl_", 16)
+                dest = ctx.core.paths.quarantine / f"{uid}.bin"
+                try:
+                    dest.write_bytes(data)
+                    os.chmod(dest, 0o600)
+                except Exception:
+                    pass
+                ctx.session.upload(filename, data, sha, str(dest), {"via": "ftp"})
+                fs.write(_resolve(self.cwd, filename), data)
+                await self.reply("226 Transfer complete.")
+            finally:
+                BODY_SLOTS.release()
         elif cmd == "DELE":
             p = _resolve(self.cwd, arg)
             fs.remove(p)
@@ -229,8 +252,7 @@ class FTPSession:
             self.rename_from = _resolve(self.cwd, arg)
             await self.reply("350 Ready for RNTO.")
         elif cmd == "RNTO":
-            if self.rename_from and self.rename_from in fs.entries:
-                fs.entries[_resolve(self.cwd, arg)] = fs.entries.pop(self.rename_from)
+            if self.rename_from and fs.rename(self.rename_from, _resolve(self.cwd, arg)):
                 await self.reply("250 Rename successful.")
             else:
                 await self.reply("550 RNFR command failed.")
