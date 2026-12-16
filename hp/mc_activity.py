@@ -9,13 +9,16 @@ from contextlib import closing
 
 from . import mc_details
 
-CHANNELS = {"java": "Java 版", "proxy": "Java 代理", "bedrock": "基岩版",
+CHANNELS = {"msmp": "服务端管理 RPC", "classic": "Classic", "lan": "局域网公告",
+            "java": "Java 版", "proxy": "Java 代理", "bedrock": "基岩版",
             "query": "Query", "rcon": "RCON", "panel": "管理面板",
             "map": "地图与统计", "ws": "WebSocket"}
 RESULTS = {"seen": "收到", "reply": "已响应", "allowed": "模拟通过", "denied": "拒绝",
            "invalid": "格式异常", "incomplete": "未完成", "ignored": "未响应",
            "missing": "未找到", "error": "处理错误", "closed": "结束"}
 ACTIONS = {
+    "proxy_v1": "PROXY v1 头", "proxy_v2": "PROXY v2 头", "announce": "局域网公告",
+    "identify": "Classic 识别", "rpc": "管理 RPC", "discover": "方法发现",
     "handshake": "握手", "legacy": "旧版探测", "status": "服务器状态", "ping": "延迟探测",
     "direct_ping": "直接 Ping", "login": "登录开始", "frame": "数据帧", "end": "会话汇总",
     "challenge": "挑战请求", "basic": "基本查询", "full": "完整查询", "token": "挑战校验",
@@ -41,6 +44,7 @@ ACTIONS.update({
 END_CAUSES = {"handler_end": "处理结束", "idle_timeout": "空闲超时", "udp_idle": "UDP 空闲",
               "shutdown": "服务关闭", "cancelled": "任务取消", "error": "处理出错", "closed": "连接结束"}
 FIELDS = {
+    "motd_bytes": "公告字节", "cpe": "Classic 扩展标记",
     "engine": "模拟服务端", "instance_state": "模拟实例状态", "instance_found": "实例匹配",
     "step": "会话序号", "previous": "上一动作", "gap_ms": "间隔 ms", "streak": "连续同类次数",
     "prior_seen": "已见前置步骤", "prior_ms": "距前置步骤 ms",

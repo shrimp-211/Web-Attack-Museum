@@ -11,6 +11,7 @@ import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .. import mc_activity
+from ..event_context import METHODS
 from ..persona import VFS
 from ..util import b64d, rand_id, sha256_hex, sanitize_filename
 from . import apps, v3apps, v3site
@@ -113,7 +114,7 @@ def _body_text(body: bytes) -> str | None:
 
 def _emit_raw_http(ctx: Ctx, app: str, req: dict):
     """Keep the complete request (raw target, headers and exact body bytes)."""
-    ctx.session.emit("PROBE", {
+    return ctx.session.emit("PROBE", {
         "protocol": "http", "detail": "raw_request", "app": app,
         "method": req["method"], "raw_target": req.get("raw_target", req["target"]),
         "target": req["target"], "path": req["path"], "query": req["query"],
@@ -361,6 +362,16 @@ async def _send(ctx: Ctx, status: int, ctype: str, body, headers: dict | None = 
     head = f"HTTP/1.1 {status} {reasons.get(status, 'OK')}\r\n"
     head += "".join(f"{k}: {v}\r\n" for k, v in hdrs.items())
     await ctx.send(head.encode() + b"\r\n" + body)
+    if getattr(ctx, "http_trace", None):
+        start, parent, index, method, size, truncated = ctx.http_trace
+        ctx.http_trace = None
+        ctx.session.emit("HTTP_RESULT", {
+            "request_index": index, "method": method, "status": status,
+            "request_bytes": size, "response_bytes": len(body), "body_truncated": truncated,
+            "handler_ms": int((time.monotonic()-start)*1000), "tls": bool(ctx.tls),
+            "keep_alive": not close and status != 101 and not ctx.closed,
+            "result": "error" if ctx.closed else "failed" if status >= 400 else "success",
+        }, parent=parent)
     if close:
         ctx.closed = True
 
@@ -852,7 +863,10 @@ async def http_handler(ctx: Ctx):
                             if path == pref or path.startswith(pref + "/")), app)
         # Full retention: every HTTP request is journaled verbatim before any
         # simulator branch (including auth headers, query and body bytes).
-        _emit_raw_http(ctx, cur_app, req)
+        parent = _emit_raw_http(ctx, cur_app, req)
+        ctx.http_trace = (time.monotonic(), parent, requests,
+                          req["method"] if req["method"] in METHODS else "OTHER",
+                          len(req["body"]), bool(req.get("body_truncated")))
         mc_activity.web_start(ctx, cur_app, req)
         # These ports must never fall through to legacy login, upload, WebSocket
         # or command handlers, even for unknown paths or unsupported methods.

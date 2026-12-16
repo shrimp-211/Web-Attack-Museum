@@ -20,8 +20,8 @@ import time
 from pathlib import Path
 
 from .backendproxy import try_backend
-from .sim import REG, http
-from .sim.base import Ctx
+from .sim import METADATA_TCP, METADATA_UDP, UDP_SERVICES, REG, http
+from .sim.base import Ctx, MetadataCtx
 from .sim import udp as udp_sim
 from .util import get_original_dst
 
@@ -153,7 +153,8 @@ class Dispatcher:
             dyn = None
             manager = getattr(self.core, "dynbackends", None)
             mapped = manager.mapped_service(dest_port) if hasattr(manager, "mapped_service") else ""
-            if not (dedicated or shared or mapped):
+            metadata = dest_port in METADATA_TCP and not mapped
+            if not (dedicated or shared or mapped or metadata):
                 try:
                     dyn = self.core.router.lookup(dest_port)
                 except Exception:
@@ -241,6 +242,7 @@ class Dispatcher:
                             rest = await asyncio.wait_for(reader.readuntil(b"\n"), min(handshake_timeout, 5.0))
                         except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
                             return
+                        sess.add_bytes(inb=len(rest))
                         prefix += rest
                     line = prefix.partition(b"\n")[0]
                     if len(line) > http.MAX_HEADER:
@@ -253,6 +255,14 @@ class Dispatcher:
                     except ValueError:
                         return
                     simulate = bool(http.special_app(dest_port, path))
+            if metadata:
+                ctx = MetadataCtx(self.core, persona, sess, reader, writer, dest_port, prefix, tls)
+                try:
+                    await asyncio.wait_for(REG.get(dest_port)(ctx), 30)
+                    reason = "handler_end"
+                except asyncio.TimeoutError:
+                    reason = "idle_timeout"
+                return
             if simulate:
                 ctx = Ctx(self.core, persona, sess, reader, writer, dest_port, prefix, tls)
                 await REG.get(dest_port)(ctx)
@@ -434,7 +444,7 @@ class UDPDispatcher:
             session, _ = ent
         if session is None or session.closed:
             persona = self.core.persona_for(src_ip)
-            service = {25565: "minecraft-query", 19132: "bedrock", 19133: "bedrock"}.get(
+            service = UDP_SERVICES.get(
                 dst_port, REG.service_for(dst_port) or f"udp/{dst_port}")
             session = self.core.new_session(src_ip, src_port, dst_port, "udp", service, persona)
             if session is None:
@@ -444,11 +454,13 @@ class UDPDispatcher:
             self.sessions[key] = (session, time.time())
         else:
             self.sessions[key] = (session, time.time())
+        session.add_bytes(inb=len(data))
         handler = udp_sim.HANDLERS.get(dst_port)
         ctx = _UDPCtx(session, session.persona, self.core, src_ip, src_port, dst_port)
-        session.emit("PROBE", {"protocol": "udp", "dest_port": dst_port,
-                               "size": len(data),
-                               "payload_b64": base64.b64encode(data).decode("ascii")})
+        if dst_port not in METADATA_UDP:
+            session.emit("PROBE", {"protocol": "udp", "dest_port": dst_port,
+                                   "size": len(data),
+                                   "payload_b64": base64.b64encode(data).decode("ascii")})
         reply = None
         try:
             if handler is not None:
@@ -459,7 +471,9 @@ class UDPDispatcher:
         except Exception as exc:
             session.emit("ERROR", {"detail": f"udp handler: {exc}"})
         if reply:
-            self._send_reply(src_ip, src_port, dst_ip, dst_port, reply)
+            sent = self._send_reply(src_ip, src_port, dst_ip, dst_port, reply)
+            if sent:
+                session.add_bytes(outb=sent)
         session.touch()
 
     def _send_reply(self, src_ip, src_port, dst_ip, dst_port, payload: bytes):
@@ -482,7 +496,7 @@ class UDPDispatcher:
                 log.debug("udp reply socket %s:%s failed: %s", dst_ip, dst_port, exc)
                 return
         try:
-            s.sendto(payload, (src_ip, src_port))
+            return s.sendto(payload, (src_ip, src_port))
         except OSError:
             pass
 

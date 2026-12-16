@@ -24,6 +24,26 @@ def _sf_send(chan, payload: bytes):
 BANNER_PREFIX = "SSH-2.0-"
 
 
+class _CountedChannel:
+    """Count post-auth channel payloads without retaining them."""
+    def __init__(self, channel, session):
+        self.channel = channel
+        self.session = session
+
+    def __getattr__(self, name):
+        return getattr(self.channel, name)
+
+    def recv(self, *args, **kwargs):
+        data = self.channel.recv(*args, **kwargs)
+        self.session.add_bytes(inb=len(data))
+        return data
+
+    def send(self, *args, **kwargs):
+        size = self.channel.send(*args, **kwargs)
+        self.session.add_bytes(outb=size)
+        return size
+
+
 class SSHServerInterface(paramiko.ServerInterface):
     def __init__(self, core, session, persona, channel_holder, ready=None):
         self.core = core
@@ -207,6 +227,7 @@ class SSHListener(threading.Thread):
                 session.client_fp = (transport.remote_version or "")[:120]
             except Exception:
                 pass
+            chan = _CountedChannel(chan, session)
             if holder.get("subsystem") == "sftp":
                 self._run_sftp(session, persona, iface.username, chan)
                 return

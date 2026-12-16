@@ -240,7 +240,9 @@ async def minecraft_handler(ctx: Ctx):
     ctx.mc_frames = 0
     started = time.monotonic()
     # On cancellation or an unhandled error Session.close supplies the actual end cause.
-    await _java(ctx)
+    from .mc_protocols import proxy_header
+    if ctx.mc_channel != "proxy" or await proxy_header(ctx):
+        await _java(ctx)
     record(ctx, ctx.mc_channel, "end", "closed", elapsed_ms=elapsed(started),
            frames=ctx.mc_frames, version=getattr(ctx, "mc_version", None))
 
