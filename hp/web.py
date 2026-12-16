@@ -3,13 +3,21 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import heapq
 import json
 import logging
+import re
+import secrets
+import shutil
 import sqlite3
 import threading
 import time
 import zipfile
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections import deque
+from http.server import BaseHTTPRequestHandler
+
+from .bus import ReadBudgetExceeded
+from .guards import BoundedHTTPServer as ThreadingHTTPServer, busy
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -19,6 +27,7 @@ log = logging.getLogger("hp.web")
 
 
 LOGIN_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="referrer" content="same-origin">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>登录 · 蜜罐控制台</title>
 <style>
 body{background:#0d1117;color:#c9d1d9;font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;
@@ -156,6 +165,7 @@ a{color:var(--blue);text-decoration:none}
   <span class="spacer"></span>
   <span class="pill on" id="sesspill">活跃会话 —</span>
   <span class="pill" id="timepill" title="总览数据更新时间">—</span>
+  <button class="btn" type="button" onclick="api('/api/logout',{method:'POST',body:'{}'}).then(()=>location.replace('/'))">退出</button>
 </header>
 <nav aria-label="控制台页面">
   <button data-tab="overview" class="active">总览</button>
@@ -655,7 +665,7 @@ async function loadSessions(){
   const d = await api('/api/sessions?limit=300&ip='+encodeURIComponent(ip));
   $('#sessions').innerHTML = `<table><tr><th>开始</th><th>来源</th><th>端口</th><th>服务</th><th>Persona</th>
     <th>状态</th><th>事件</th><th>认证✓/✗</th><th>命令</th><th>Session</th></tr>` +
-    d.sessions.map(s=>`<tr class="click" onclick="openSession('${esc(s.session_id)}')">
+    d.sessions.map(s=>`<tr class="click" data-key="${esc(s.session_id)}" onclick="openSession(this.dataset.key)">
       <td class="mono">${fmt(s.started)}</td><td class="mono">${esc(s.source_ip)}</td><td>${s.dest_port}</td>
       <td>${esc(s.service_id)}</td><td>${esc(s.persona_id)}</td><td><span class="tag ${s.status==='active'?'green':''}">${esc(s.status)}</span></td>
       <td>${s.event_count}</td><td>${s.auth_ok}/${s.auth_fail}</td><td>${s.cmd_count}</td>
@@ -741,7 +751,7 @@ async function loadCreds(){
       <td class="mono"><span id="pw-${esc(c.credential_id)}">${esc(c.masked)}</span></td>
       <td><span class="tag ${c.synthetic?'purple':''}">${esc(c.credential_type)}${c.synthetic?' · synthetic':''}</span></td>
       <td class="mono small">${esc(c.password_fingerprint)}</td><td class="small">${esc(c.source_lure||'')}</td>
-      <td><button class="btn" onclick="revealCred('${esc(c.credential_id)}')">查看</button></td></tr>`).join('') + '</table>';
+      <td><button class="btn" data-key="${esc(c.credential_id)}" onclick="revealCred(this.dataset.key)">查看</button></td></tr>`).join('') + '</table>';
 }
 async function revealCred(id){
   if(!confirm('查看明文会记录审计日志。继续？')) return;
@@ -808,13 +818,22 @@ async function loadReports(){
 }
 async function makeReport(){
   const campaign = $('#rep-campaign').value.trim();
-  const d = await api('/api/report', {method:'POST', body: JSON.stringify({campaign})});
-  alert('已生成: '+d.name);
-  loadReports();
+  try {
+    const d = await api('/api/report', {method:'POST', body: JSON.stringify({campaign})});
+    alert('已生成 '+d.name);
+    loadReports();
+  } catch(e) {
+    alert(e.message==='HTTP 413'?'报告过大，请选择单个活动组后重试。':'暂时无法生成报告，请检查系统状态。');
+  }
 }
 async function loadStatus(){
   const d = await api('/api/status');
-  $('#status').innerHTML = `<pre>${esc(JSON.stringify(d, null, 2))}</pre>`;
+  const reason=d.disk_low?'剩余磁盘空间不足':d.admission_paused?'队列或写入压力过高':'';
+  const mib=n=>(Number(n)/1048576).toFixed(1);
+  $('#status').innerHTML = `<p role="status"><span class="tag ${reason?'red':'green'}">${reason?'暂停接入':'正常接入'}</span> ${reason}</p>
+    <p>写入队列 ${d.bus_queue} / ${d.bus_queue_capacity} 条 · 估算 ${mib(d.bus_queue_bytes)} / ${mib(d.bus_bytes_capacity)} MiB</p>
+    <p>丢弃 ${d.events_dropped} · 写入失败 ${d.writer_failures} · UDP 限流 ${d.udp_throttled}</p>
+    <details><summary>完整状态</summary><pre>${esc(JSON.stringify(d, null, 2))}</pre></details>`;
 }
 
 async function loadGraph(){
@@ -982,7 +1001,7 @@ async function loadSoftware(){
         <td class="mono small">${esc(x.image||'—')} ${x.image_exists?'<span class="tag green">已验证</span>':'<span class="tag">未验证</span>'}</td>
         <td>${esc(x.memory||'')}</td><td>${esc(x.auth_capture||'')}</td>
         <td class="small">${esc((x.notes||'').slice(0,220))}</td>
-        <td>${x.image_exists?`<button class="btn" onclick="deploySoftware('${esc(x.name)}')">部署</button>`:''}</td></tr>`).join('')+'</table>'
+        <td>${x.image_exists?`<button class="btn" data-key="${esc(x.name)}" onclick="deploySoftware(this.dataset.key)">部署</button>`:''}</td></tr>`).join('')+'</table>'
       :'<div class="empty">无匹配软件</div>';
   } catch(e) { $('#soft-results').textContent=e.message; }
 }
@@ -1158,12 +1177,12 @@ async function loadIntegrity(){
   const d=await api('/api/integrity');
   const c=d.event_chain||{};
   let html=`<p>事件哈希链: <span class="tag ${c.valid?'green':'red'}">${c.valid?'VALID':'INVALID'}</span>
-    检查 ${c.checked} 条，最后哈希 <code>${esc((c.last_hash||'').slice(0,24))}…</code></p>
+    ${c.truncated?'仅检查最新记录，共':'检查 '}${c.checked} 条，最后哈希 <code>${esc((c.last_hash||'').slice(0,24))}…</code></p>
     <p class="muted small">文件: ${esc((c.files||[]).join(', '))}</p>`;
   const rp=await api('/api/reports');
   html+=`<h2>证据包签名校验</h2><table><tr><th>文件</th><th>时间</th><th>操作</th></tr>`+
     rp.reports.map(r=>`<tr><td class="mono">${esc(r.name)}</td><td class="mono">${fmt(r.mtime)}</td>
-      <td><button class="btn" onclick="verifyRep('${esc(r.name)}')">验证 Ed25519</button></td></tr>`).join('')+'</table>';
+      <td><button class="btn" data-key="${esc(r.name)}" onclick="verifyRep(this.dataset.key)">验证 Ed25519</button></td></tr>`).join('')+'</table>';
   $('#integrity').innerHTML=html;
 }
 async function verifyRep(name){
@@ -1300,15 +1319,35 @@ setInterval(()=>{
 
 
 def verify_chain(paths, max_files: int = 2, max_lines: int = 20000) -> dict:
-    files = sorted(Path(paths.events).glob("events-*.jsonl"))[-max_files:]
-    lines: list[str] = []
-    for f in files:
-        try:
-            lines.extend(f.read_text(encoding="utf-8").splitlines())
-        except Exception:
-            continue
-    lines = [l for l in lines if l.strip()][-max_lines:]
+    files = heapq.nlargest(max_files, Path(paths.events).glob("events-*.jsonl"))
+    lines = deque()
+    remaining = 8*1024*1024
+    truncated = False
     valid = True
+    # Read only the latest complete rows. Never read a whole daily journal.
+    for f in files:
+        if not remaining or len(lines) >= max_lines:
+            truncated = True
+            break
+        try:
+            with f.open("rb") as fh:
+                start = max(0, fh.seek(0, 2)-remaining)
+                fh.seek(start)
+                chunk = fh.read(remaining)
+            remaining -= len(chunk)
+            if start:
+                truncated = True
+                chunk = chunk.partition(b"\n")[2]
+            for raw in reversed(chunk.splitlines()):
+                if len(lines) >= max_lines:
+                    truncated = True
+                    break
+                if raw.strip():
+                    lines.appendleft(raw)
+        except OSError:
+            valid = False
+    if not lines:
+        valid = False
     count = 0
     last_hash = ""
     expected_prev = None
@@ -1332,28 +1371,46 @@ def verify_chain(paths, max_files: int = 2, max_lines: int = 20000) -> dict:
             valid = False
             errors.append(str(exc)[:80])
     return {"valid": valid, "checked": count, "last_hash": last_hash,
-            "files": [f.name for f in files], "errors": errors[:5]}
+            "files": [f.name for f in reversed(files)], "errors": errors[:5], "truncated": truncated}
 
 
 def verify_report(paths, name: str) -> dict:
-    safe = Path(name).name
-    f = Path(paths.reports) / safe
-    if not f.exists() or not safe.startswith("evidence-") or not safe.endswith(".zip"):
+    f = Path(paths.reports) / name
+    if (not re.fullmatch(r"evidence-[a-zA-Z0-9._-]{1,200}\.zip", name)
+            or f.is_symlink() or not f.is_file()):
         return {"valid": False, "error": "not found"}
     try:
-        with zipfile.ZipFile(f) as z:
-            manifest = z.read("manifest.json")
-            sig = z.read("manifest.sig")
-            pub = z.read("public_key.pem")
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        # Trust only the local public key, never a key supplied by the archive.
+        pub = (Path(paths.keys)/"sign_ed25519.pub.pem").read_bytes()
         key = serialization.load_pem_public_key(pub)
-        data = json.loads(manifest.decode())
-        canonical_bytes = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
-        key.verify(sig, canonical_bytes)
+        if not isinstance(key, Ed25519PublicKey) or f.stat().st_size > 128*1024*1024:
+            raise ValueError()
+        with zipfile.ZipFile(f) as z:
+            names = set(z.namelist())
+            if (len(names) != len(z.infolist()) or len(names) > 8192
+                    or sum(i.file_size for i in z.infolist()) > 128*1024*1024
+                    or z.getinfo("manifest.json").file_size > 2*1024*1024
+                    or z.getinfo("manifest.sig").file_size != 64
+                    or z.getinfo("public_key.pem").file_size != len(pub)
+                    or z.read("public_key.pem") != pub):
+                raise ValueError()
+            data = json.loads(z.read("manifest.json"))
+            key.verify(z.read("manifest.sig"), json.dumps(data, sort_keys=True, separators=(",", ":")).encode())
+            if not isinstance(data, dict) or set(data) != names - {
+                    "manifest.json", "manifest.sig", "public_key.pem", "signature.json"}:
+                raise ValueError()
+            for entry, expected in data.items():
+                digest = hashlib.sha256()
+                with z.open(entry) as src:
+                    for block in iter(lambda: src.read(65536), b""):
+                        digest.update(block)
+                if digest.hexdigest() != expected:
+                    raise ValueError()
         return {"valid": True, "entries": len(data), "signature": "Ed25519"}
-    except Exception as exc:
-        return {"valid": False, "error": str(exc)[:200]}
+    except Exception:
+        return {"valid": False, "error": "signature, contents or size check failed"}
 
 
 def _backend_kind(name: str, image: str) -> str:
@@ -1413,10 +1470,21 @@ class WebConsole:
     def stop(self):
         if self.httpd:
             self.httpd.shutdown()
+            self.httpd.server_close()
 
 
 def make_handler(core, token):
     reader = core.reader
+    sessions: dict[str, float] = {}
+    failures = {}
+    auth_lock = threading.Lock()
+    heavy_job = threading.Lock()
+    cookie_lifetime = 8 * 3600
+    secure = "; Secure" if getattr(core, "settings", {}).get("web", {}).get("secure_cookie") else ""
+
+    class RequestError(ValueError):
+        def __init__(self, status):
+            self.status = status
 
     event_preview = """SELECT rowid AS cursor,event_id,ts,ts_iso,session_id,campaign_id,
         source_ip,source_port,dest_port,protocol,service_id,persona_id,event_type,phase,origin,
@@ -1436,6 +1504,7 @@ def make_handler(core, token):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Frame-Options", "DENY")
@@ -1450,77 +1519,142 @@ def make_handler(core, token):
         def _json(self, code: int, obj):
             self._send(code, json.dumps(obj, ensure_ascii=False, default=str).encode(), "application/json")
 
-        def _authed(self, query: dict) -> bool:
-            cookies = self.headers.get("Cookie", "")
-            for part in cookies.split(";"):
-                if "=" in part:
-                    k, v = part.split("=", 1)
-                    if k.strip() == "hp_token" and ct_equal(v.strip(), token):
-                        return True
-            hdr = self.headers.get("X-Token") or self.headers.get("Authorization", "").replace("Bearer ", "")
-            if hdr and ct_equal(hdr.strip(), token):
-                return True
-            if query.get("token") and ct_equal(query["token"][0], token):
-                return True
-            return False
+        def _session(self):
+            with auth_lock:
+                t = time.monotonic()
+                for part in self.headers.get("Cookie", "").split(";"):
+                    name, _, key = part.strip().partition("=")
+                    if name == "hp_session" and sessions.get(key, 0) > t:
+                        return key
+            return None
 
-        def _body(self) -> dict:
+        def _verify(self, supplied):
+            if not token:
+                return False
+            with auth_lock:
+                t = time.monotonic()
+                peer = self.client_address[0]
+                if peer not in failures:
+                    if len(failures) >= 256:
+                        failures.pop(next(iter(failures)))
+                    failures[peer] = deque(maxlen=30)
+                recent = failures[peer]
+                while recent and recent[0] <= t-60:
+                    recent.popleft()
+                if len(recent) >= recent.maxlen:
+                    raise RequestError(429)
+                if supplied and ct_equal(supplied, token):
+                    return True
+                recent.append(t)
+                return False
+
+        def _login(self, supplied):
+            if not self._verify(supplied):
+                self._send(401, LOGIN_HTML.replace("__ERROR__", '<div class="err">Token 无效</div>').encode(),
+                           "text/html; charset=utf-8")
+                return
+            sid = secrets.token_urlsafe(32)
+            with auth_lock:
+                if len(sessions) >= 128:
+                    sessions.pop(next(iter(sessions)))
+                sessions[sid] = time.monotonic() + cookie_lifetime
+            self._send(302, b"", "text/html", {"Location": "/", "Set-Cookie":
+                       f"hp_session={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age={cookie_lifetime}{secure}"})
+
+        def _body(self, size):
+            raw = self.rfile.read(size)
+            if len(raw) != size:
+                raise RequestError(400)
+            return raw.decode("utf-8")
+
+        def _dispatch(self, post):
+            self.close_connection = True
+            if len(self.path) > 8192:
+                raise RequestError(414)
+            u = urlparse(self.path)
+            if u.scheme or u.netloc or len(self.headers.get_all("Host", [])) != 1:
+                raise RequestError(400)
+            q = parse_qs(u.query, max_num_fields=64)
+            lengths = self.headers.get_all("Content-Length", [])
+            if ("Transfer-Encoding" in self.headers or len(lengths)>1 or
+                    lengths and not re.fullmatch(r"[0-9]{1,10}", lengths[0])):
+                raise RequestError(400)
+            n = int(lengths[0]) if lengths else 0
+            if n > (4096 if u.path == "/login" else 1_000_000):
+                raise RequestError(413)
+            if post:
+                origin = self.headers.get("Origin")
+                host = self.headers["Host"]
+                if (self.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none")
+                        or origin is not None and origin not in ("http://"+host, "https://"+host)):
+                    raise RequestError(403)
+                if u.path == "/login":
+                    fields = parse_qs(self._body(n), max_num_fields=8)
+                    return self._login(fields.get("token", [""])[0])
+            elif n:
+                raise RequestError(400)
+            elif u.path == "/" and q.get("token"):
+                if not getattr(core, "settings", {}).get("web", {}).get("allow_query_login", False):
+                    raise RequestError(403)
+                return self._login(q["token"][0])
+
+            sid = self._session()
+            auth = self.headers.get("Authorization", "")
+            hdr = self.headers.get("X-Token") or (auth[7:] if auth.startswith("Bearer ") else "")
+            authed = sid or (hdr and self._verify(hdr.strip()))
+            if not post and u.path == "/":
+                page = APP_HTML if authed else LOGIN_HTML.replace("__ERROR__", "")
+                return self._send(200, page.encode(), "text/html; charset=utf-8")
+            if not authed:
+                return self._json(401, {"ok": False, "error": "unauthorized"})
+            if "limit" in q and not 1 <= int(q["limit"][0]) <= 3000:
+                raise RequestError(400)
+            if not post:
+                if u.path in ("/api/integrity", "/api/graph", "/api/diff", "/api/minecraft"):
+                    return self._exclusive(self._api_get, u.path, q)
+                return self._api_get(u.path, q)
+            if (n or sid) and self.headers.get_content_type() != "application/json":
+                raise RequestError(415)
+            body = json.loads(self._body(n)) if n else {}
+            if not isinstance(body, dict):
+                raise RequestError(400)
+            if u.path == "/api/logout":
+                with auth_lock:
+                    sessions.pop(sid, None)
+                return self._send(200, b'{"ok":true}', "application/json", {"Set-Cookie":
+                                  f"hp_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}"})
+            if u.path in ("/api/report", "/api/analyze", "/api/ai"):
+                if busy(core):
+                    raise RequestError(503)
+                return self._exclusive(self._api_post, u.path, body, q)
+            self._api_post(u.path, body, q)
+
+        def _exclusive(self, action, *args):
+            if not heavy_job.acquire(blocking=False):
+                raise RequestError(503)
             try:
-                n = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(min(n, 1_000_000)) if n else b""
-                return json.loads(raw.decode("utf-8") or "{}") if raw else {}
-            except Exception:
-                return {}
+                return action(*args)
+            finally:
+                heavy_job.release()
 
-        # ---- routes ------------------------------------------------------
         def do_GET(self):
-            u = urlparse(self.path)
-            q = parse_qs(u.query)
-            path = u.path
-            if path == "/" :
-                if not self._authed(q):
-                    self._send(200, LOGIN_HTML.replace("__ERROR__", "").encode(), "text/html; charset=utf-8")
-                    return
-                if q.get("token"):
-                    self._send(302, b"", "text/html", {"Location": "/", "Set-Cookie":
-                        f"hp_token={token}; Path=/; HttpOnly; SameSite=Strict"})
-                    return
-                self._send(200, APP_HTML.encode(), "text/html; charset=utf-8")
-                return
-            if not self._authed(q):
-                self._json(401, {"ok": False, "error": "unauthorized"})
-                return
             try:
-                self._api_get(path, q)
-            except Exception as exc:
-                self._json(500, {"ok": False, "error": str(exc)})
+                self._dispatch(self.command == "POST")
+            except RequestError as exc:
+                self._json(exc.status, {"ok": False, "error": "request rejected"})
+            except (ValueError, RecursionError, OverflowError):
+                self._json(400, {"ok": False, "error": "invalid request"})
+            except ReadBudgetExceeded:
+                self._json(413, {"ok": False, "error": "结果过大，请缩小查询范围"})
+            except sqlite3.OperationalError:
+                self._json(503, {"ok": False, "error": "query unavailable"})
+            except (ConnectionError, TimeoutError):
+                return
+            except Exception:
+                log.exception("console request failed")
+                self._json(500, {"ok": False, "error": "request failed"})
 
-        def do_POST(self):
-            u = urlparse(self.path)
-            if u.path == "/login":
-                n = int(self.headers.get("Content-Length", "0"))
-                body = self.rfile.read(min(n, 4096)).decode("utf-8", "replace")
-                from urllib.parse import unquote_plus
-                try:
-                    fields = {k: v[0] for k, v in parse_qs(body).items()}
-                except Exception:
-                    fields = {}
-                if ct_equal(fields.get("token", ""), token):
-                    self._send(302, b"", "text/html", {
-                        "Location": "/",
-                        "Set-Cookie": f"hp_token={token}; Path=/; HttpOnly; SameSite=Strict"})
-                else:
-                    self._send(401, LOGIN_HTML.replace("__ERROR__", '<div class="err">Token 无效</div>').encode(),
-                               "text/html; charset=utf-8")
-                return
-            q = parse_qs(u.query)
-            if not self._authed(q):
-                self._json(401, {"ok": False, "error": "unauthorized"})
-                return
-            try:
-                self._api_post(u.path, self._body(), q)
-            except Exception as exc:
-                self._json(500, {"ok": False, "error": str(exc)})
+        do_POST = do_GET
 
         # ---- API ---------------------------------------------------------
         def _api_get(self, path: str, q: dict):
@@ -1531,7 +1665,7 @@ def make_handler(core, token):
                 self._json(200, ov)
             elif path == "/api/series":
                 hours = int(q.get("hours", ["24"])[0])
-                self._json(200, {"series": reader.series(min(hours, 24 * 7))})
+                self._json(200, {"series": reader.series(max(1, min(hours, 24 * 7)))})
             elif path == "/api/sessions":
                 limit = min(int(q.get("limit", ["200"])[0]), 1000)
                 ip = q.get("ip", [""])[0]
@@ -1611,21 +1745,29 @@ def make_handler(core, token):
                 rdir = Path(core.paths.reports)
                 rows = []
                 if rdir.exists():
-                    for f in sorted(rdir.glob("evidence-*.zip"), key=lambda p: p.stat().st_mtime, reverse=True):
+                    for f in heapq.nlargest(500, (f for f in rdir.glob("evidence-*.zip")
+                                                 if not f.is_symlink() and f.is_file()), key=lambda p: p.stat().st_mtime):
                         st = f.stat()
                         rows.append({"name": f.name, "size": st.st_size, "mtime": st.st_mtime})
                 self._json(200, {"reports": rows})
             elif path == "/api/download":
                 name = q.get("name", [""])[0]
-                if "/" in name or "\\" in name or not name.startswith("evidence-") or not name.endswith(".zip"):
-                    self._json(400, {"ok": False, "error": "bad name"})
-                    return
+                if not re.fullmatch(r"evidence-[a-zA-Z0-9._-]{1,200}\.zip", name):
+                    raise RequestError(400)
                 f = Path(core.paths.reports) / name
-                if not f.exists():
-                    self._json(404, {"ok": False})
-                    return
-                self._send(200, f.read_bytes(), "application/zip", {
-                    "Content-Disposition": f'attachment; filename="{name}"'})
+                if f.is_symlink() or not f.is_file():
+                    return self._json(404, {"ok": False})
+                with f.open("rb") as source:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Length", str(f.stat().st_size))
+                    self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    shutil.copyfileobj(source, self.wfile, length=65536)
             elif path == "/api/graph":
                 from .graph import campaign_graph
                 cid = q.get("campaign", [""])[0]
@@ -1912,6 +2054,13 @@ def make_handler(core, token):
                     "rejected_sessions": counts["rejected"],
                     "total_sessions": counts["total"],
                     "bus_queue": core.bus.q.qsize(),
+                    "bus_queue_bytes": core.bus.q.bytes_used,
+                    "bus_queue_capacity": core.bus.q.maxsize,
+                    "bus_bytes_capacity": core.bus.q.capacity,
+                    "udp_throttled": getattr(getattr(core.dispatcher, "_udp", None), "throttled", 0),
+                    "admission_paused": core.bus.pressured,
+                    "disk_low": core.bus.disk_low(),
+                    "writer_failures": core.bus.failures,
                     "events_written": core.bus.written,
                     "events_dropped": core.bus.dropped,
                     "analyzer_last_run": core.analyzer.last_run if core.analyzer else None,

@@ -323,7 +323,7 @@ async def handle_api(ctx, app: str, req) -> bool:
     if app == "guacamole":
         if p.startswith("/api/tokens") and m == "POST":
             from urllib.parse import parse_qs
-            fields = {k: v[0] for k, v in parse_qs(req["body"].decode("utf-8", "replace")).items()}
+            fields = {k: v[0] for k, v in parse_qs(req["body"].decode("utf-8", "replace"), max_num_fields=512).items()}
             if not ctx.session.login(fields.get("username", ""), fields.get("password", ""),
                                      service="guacamole"):
                 await _j(ctx, {"message": "Invalid login"}, status=403)
@@ -356,7 +356,7 @@ async def handle_api(ctx, app: str, req) -> bool:
             return True
         if p == "/service/rapture/session" and m == "POST":
             from urllib.parse import parse_qs
-            fields = {k: v[0] for k, v in parse_qs(req["body"].decode("utf-8", "replace")).items()}
+            fields = {k: v[0] for k, v in parse_qs(req["body"].decode("utf-8", "replace"), max_num_fields=512).items()}
             if not ctx.session.login(fields.get("username", ""), fields.get("password", ""),
                                      service="nexus"):
                 await _j(ctx, {"ok": False, "error": "Invalid credentials"}, status=401)
@@ -388,7 +388,7 @@ async def handle_api(ctx, app: str, req) -> bool:
             return True
         if p == "/api/authentication/login" and m == "POST":
             from urllib.parse import parse_qs
-            fields = {k: v[0] for k, v in parse_qs(req["body"].decode("utf-8", "replace")).items()}
+            fields = {k: v[0] for k, v in parse_qs(req["body"].decode("utf-8", "replace"), max_num_fields=512).items()}
             if not ctx.session.login(fields.get("login", ""), fields.get("password", ""),
                                      service="sonarqube"):
                 await _j(ctx, {"valid": False}, status=401)

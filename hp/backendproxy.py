@@ -58,7 +58,7 @@ async def proxy_to_backend(ctx, endpoint: dict, *, prefix: bytes | None = None,
         while True:
             data = await ctx.read(size, timeout=idle)
             if not data:
-                if ctx.reader.exception():
+                if ctx.closed or getattr(ctx.session, "closed", False) or ctx.reader.exception():
                     return
                 if not ctx.reader.at_eof() and clock() - last_io < idle:
                     continue
@@ -100,6 +100,8 @@ async def proxy_to_backend(ctx, endpoint: dict, *, prefix: bytes | None = None,
                                                return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
+            if ctx.closed or getattr(ctx.session, "closed", False):
+                break
     except Exception as exc:
         ctx.session.emit("ERROR", {"detail": f"backend pipe: {exc}"[:200]})
     finally:

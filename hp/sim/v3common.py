@@ -52,7 +52,7 @@ def fields(req) -> dict:
                         out[str(k2).lower()] = v2
     else:
         try:
-            parsed = parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True)
+            parsed = parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True, max_num_fields=512)
             for k, v in parsed.items():
                 if v:
                     out[k.lower()] = v[0]

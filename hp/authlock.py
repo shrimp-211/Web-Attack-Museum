@@ -18,7 +18,7 @@ class PasswordBindings:
         self.map: dict[tuple[str, str], str] = {}
         try:
             rows = core.reader.q(
-                "SELECT source_ip, service, password_hmac FROM auth_bindings")
+                "SELECT source_ip, service, password_hmac FROM auth_bindings ORDER BY rowid DESC LIMIT 16384")
             for r in rows:
                 if r.get("source_ip") and r.get("password_hmac"):
                     self.map[(r["source_ip"], r["service"])] = r["password_hmac"]
@@ -38,6 +38,18 @@ class PasswordBindings:
         with self.lock:
             current = self.map.get(key)
             if current is None:
+                if len(self.map) >= 16384:
+                    # Keep memory bounded without permanently blocking new sources.
+                    try:
+                        bound = self.core.reader.one(
+                            "SELECT password_hmac FROM auth_bindings WHERE source_ip=? AND service=?", key)
+                    except Exception:
+                        return False, "locked"
+                    if bound is not None:
+                        if bound["password_hmac"] == password_hmac:
+                            return True, "match"
+                        return False, "locked"
+                    self.map.pop(next(iter(self.map)))
                 self.map[key] = password_hmac
                 try:
                     self.core.bus.insert_auth_binding({

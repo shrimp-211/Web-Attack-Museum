@@ -86,6 +86,8 @@ class SynWatcher(threading.Thread):
             return
         b = self.buckets.get(src)
         if b is None:
+            if len(self.buckets) >= 2048:
+                return
             b = {"start": time.time(), "count": 0, "ports": set()}
             self.buckets[src] = b
         b["count"] += 1

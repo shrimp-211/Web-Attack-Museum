@@ -5,9 +5,17 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/tcpdump -i eth0 -s 0 -C 128 -G 3600 -w /var/lib/hp-pcap/cap-%%Y%%m%%d-%%H%%M%%S.pcap tcp or udp
+ExecStart=/usr/bin/python3 -I /opt/honeypot/scripts/pcap_guard.py
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/hp-pcap
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=128M
+TasksMax=8
 Restart=always
-RestartSec=5
+RestartSec=30
 
 [Install]
 WantedBy=multi-user.target

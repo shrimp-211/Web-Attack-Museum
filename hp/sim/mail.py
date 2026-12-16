@@ -5,6 +5,7 @@ import base64
 import os
 import time
 
+from ..guards import BODY_SLOTS, busy
 from ..util import b64d, rand_id, sha256_hex
 from .base import Ctx
 
@@ -38,7 +39,7 @@ async def smtp_handler(ctx: Ctx):
         if up.startswith("EHLO") or up.startswith("HELO"):
             host = line.split(" ", 1)[1] if " " in line else "unknown"
             ctx.set_client_fp(f"smtp:{host[:60]}")
-            await ctx.send(f"250-{p.hostname}.{p.domain}\r\n250-PIPELINING\r\n250-SIZE 52428800\r\n"
+            await ctx.send(f"250-{p.hostname}.{p.domain}\r\n250-PIPELINING\r\n250-SIZE 1048576\r\n"
                            f"250-ETRN\r\n250-AUTH PLAIN LOGIN\r\n250-ENHANCEDSTATUSCODES\r\n"
                            f"250-8BITMIME\r\n250-DSN\r\n250 SMTPUTF8\r\n")
         elif up.startswith("AUTH LOGIN"):
@@ -81,26 +82,39 @@ async def smtp_handler(ctx: Ctx):
             rcpts = []
             await ctx.sendline("250 2.1.0 Ok")
         elif up.startswith("RCPT TO:"):
+            if len(rcpts) >= 100:
+                await ctx.sendline("452 Too many recipients")
+                continue
             rcpts.append(line[8:].strip().strip("<>"))
             await ctx.sendline("250 2.1.5 Ok")
         elif up == "DATA":
-            await ctx.sendline("354 End data with <CR><LF>.<CR><LF>")
-            chunks = []
-            total = 0
-            while True:
-                dl = await ctx.read_line_text(timeout=120)
-                if dl is None:
-                    break
-                if dl.strip("\r") == ".":
-                    break
-                chunks.append(dl + "\r\n")
-                total += len(dl)
-                if total > 2 * 1024 * 1024:
-                    break
-            content = ("Received: from %s\r\nFrom: %s\r\nTo: %s\r\nSubject: (no subject)\r\n\r\n" %
-                       (ctx.session.source_ip, mail_from, ", ".join(rcpts)) + "".join(chunks)).encode()
-            await _store_mail(ctx, ",".join(rcpts), content)
-            await ctx.sendline("250 2.0.0 Ok: queued as " + rand_id("", 10).upper())
+            if not BODY_SLOTS.acquire(blocking=False):
+                await ctx.sendline("452 Insufficient resources")
+                return
+            try:
+                await ctx.sendline("354 End data with <CR><LF>.<CR><LF>")
+                chunks = []
+                total = 0
+                while True:
+                    dl = await ctx.read_line_text(timeout=120)
+                    if not ctx.line_complete:
+                        return
+                    if dl.strip("\r") == ".":
+                        break
+                    chunks.append(dl + "\r\n")
+                    total += len(dl.encode())+2
+                    if total > 1024 * 1024 or len(chunks) > 8192:
+                        await ctx.sendline("552 Message too large")
+                        return
+                content = ("Received: from %s\r\nFrom: %s\r\nTo: %s\r\nSubject: (no subject)\r\n\r\n" %
+                           (ctx.session.source_ip, mail_from, ", ".join(rcpts)) + "".join(chunks)).encode()
+                if busy(ctx.core):
+                    return
+                await _store_mail(ctx, ",".join(rcpts), content)
+                await ctx.sendline("250 2.0.0 Ok: queued as " + rand_id("", 10).upper())
+                del content, chunks
+            finally:
+                BODY_SLOTS.release()
         elif up == "STARTTLS":
             await ctx.sendline("454 4.7.0 TLS not available due to local problem")
         elif up == "RSET":

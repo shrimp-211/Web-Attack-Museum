@@ -34,11 +34,15 @@ class _CountedChannel:
         return getattr(self.channel, name)
 
     def recv(self, *args, **kwargs):
+        if self.session.closed or self.session.exhausted:
+            return b""
         data = self.channel.recv(*args, **kwargs)
         self.session.add_bytes(inb=len(data))
         return data
 
     def send(self, *args, **kwargs):
+        if self.session.closed or self.session.exhausted:
+            raise EOFError("session limit")
         size = self.channel.send(*args, **kwargs)
         self.session.add_bytes(outb=size)
         return size
@@ -125,6 +129,7 @@ class SSHListener(threading.Thread):
         self.core = core
         self.port = port
         self.bound_port = None
+        self.slots = threading.BoundedSemaphore(24)
         self.sock: socket.socket | None = None
         self.stop_event = threading.Event()
 
@@ -148,7 +153,14 @@ class SSHListener(threading.Thread):
                 continue
             except OSError:
                 break
-            threading.Thread(target=self._handle, args=(conn, addr), daemon=True).start()
+            if not self.slots.acquire(blocking=False):
+                conn.close()
+                continue
+            try:
+                threading.Thread(target=self._serve, args=(conn, addr), daemon=True).start()
+            except RuntimeError:
+                self.slots.release()
+                conn.close()
         try:
             s.close()
         except OSError:
@@ -163,6 +175,21 @@ class SSHListener(threading.Thread):
                 pass
 
     # ---- per connection --------------------------------------------------
+    def _serve(self, conn, addr):
+        def expire():
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        timer = threading.Timer(max(10, int(self.core.settings.limits.get("session_seconds", 900))), expire)
+        try:
+            timer.start()
+            self._handle(conn, addr)
+        finally:
+            timer.cancel()
+            conn.close()
+            self.slots.release()
+
     def _handle(self, conn: socket.socket, addr):
         src_ip, src_port = addr[0], addr[1]
         dest_port = self.port
@@ -350,7 +377,7 @@ class SSHListener(threading.Thread):
                 if len(lb) < 4:
                     break
                 ln = struct.unpack(">I", lb)[0]
-                if ln == 0 or ln > 16 * 1024 * 1024:
+                if ln == 0 or ln > 1024 * 1024:
                     break
                 pkt = self._rx(chan, ln)
                 if len(pkt) < 5:
@@ -365,6 +392,9 @@ class SSHListener(threading.Thread):
                 rid = struct.unpack(">I", pkt[1:5])[0]
                 body = pkt[5:]
                 try:
+                    if typ in (3, 11) and len(handles) >= 32:
+                        _sf_send(chan, self._status(rid, 4))
+                        continue
                     if typ == 16:  # REALPATH
                         path, _ = self._rd_str(body, 0)
                         p = sh.resolve(path.decode("utf-8", "replace"))
@@ -429,6 +459,9 @@ class SSHListener(threading.Thread):
                         if not st or st["kind"] != "file":
                             _sf_send(chan, self._status(rid, 4)); continue
                         old = fs.read(st["path"]) or b""
+                        if offset + len(data) > 1024 * 1024:
+                            _sf_send(chan, self._status(rid, 4))
+                            continue
                         if offset > len(old):
                             old += b"\x00" * (offset - len(old))
                         new = old[:offset] + data + old[offset + len(data):]
@@ -438,7 +471,7 @@ class SSHListener(threading.Thread):
                     elif typ == 4:  # CLOSE
                         h, _ = self._rd_str(body, 0)
                         st = handles.pop(h, None)
-                        if st and st.get("dirty"):
+                        if st and st.get("dirty") and not session.exhausted:
                             data = fs.read(st["path"]) or b""
                             sha = sha256_hex(data)
                             uid = rand_id("upl_", 16)
@@ -467,8 +500,7 @@ class SSHListener(threading.Thread):
                         new, _ = self._rd_str(body, off)
                         src = sh.resolve(old.decode("utf-8", "replace"))
                         dst = sh.resolve(new.decode("utf-8", "replace"))
-                        if src in fs.entries:
-                            fs.entries[dst] = fs.entries.pop(src)
+                        if fs.rename(src, dst):
                             _sf_send(chan, self._status(rid, 0))
                         else:
                             _sf_send(chan, self._status(rid, 2))
@@ -536,6 +568,8 @@ class SSHListener(threading.Thread):
                 if not data:
                     break
                 buf += data.decode("utf-8", "replace")
+                if len(buf) > 262144:
+                    return
                 while "]]>]]>" in buf:
                     chunk, buf = buf.split("]]>]]>", 1)
                     if "<rpc" not in chunk:
@@ -616,6 +650,8 @@ class SSHListener(threading.Thread):
                         chan.close()
                         return
                     elif ch >= " ":
+                        if len(buf) >= 8192:
+                            return
                         buf += ch
                         chan.send(ch.encode())
         finally:

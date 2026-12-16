@@ -134,7 +134,7 @@ def test_api(tmp):
     manager = Mock(enabled=True)
     manager.stats.return_value = {'services': [{'service': 'lumen', 'image': 'hp-lumen:1',
         'running': True, 'pinned': True, 'env': {'password': SECRET}, 'command': SECRET}], 'secrets': SECRET}
-    core = SimpleNamespace(reader=bus.Reader(db_file), dynbackends=manager, settings={})
+    core = SimpleNamespace(reader=bus.Reader(db_file), dynbackends=manager, settings={'web': {'allow_query_login': True}})
     token = 'test-token-only'
     server = web.ThreadingHTTPServer(('127.0.0.1', 0), web.make_handler(core, token))
     thread = threading.Thread(target=server.serve_forever, daemon=True)

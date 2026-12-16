@@ -42,7 +42,7 @@ ACTIONS.update({
     "server_full": "连接已满通知", "banned": "连接拒绝通知",
 })
 END_CAUSES = {"handler_end": "处理结束", "idle_timeout": "空闲超时", "udp_idle": "UDP 空闲",
-              "shutdown": "服务关闭", "cancelled": "任务取消", "error": "处理出错", "closed": "连接结束"}
+              "resource_limit": "资源限制", "shutdown": "服务关闭", "cancelled": "任务取消", "error": "处理出错", "closed": "连接结束"}
 FIELDS = {
     "motd_bytes": "公告字节", "cpe": "Classic 扩展标记",
     "engine": "模拟服务端", "instance_state": "模拟实例状态", "instance_found": "实例匹配",

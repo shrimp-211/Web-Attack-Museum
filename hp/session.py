@@ -9,6 +9,7 @@ from collections import defaultdict, deque
 from typing import TYPE_CHECKING
 
 from .event_context import SessionActivity
+from .guards import busy
 from .util import campaign_id, event_id, iso, now, rand_id
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -50,6 +51,10 @@ class Session:
         self.bytes_out = 0
         self.client_fp = ""
         self.activity = SessionActivity()
+        limits = getattr(getattr(core, "settings", None), "limits", {})
+        self.byte_limit = max(1024, int(limits.get("session_bytes", 8388608)))
+        self.event_limit = max(16, int(limits.get("session_events", 4096)))
+        self.age_limit = max(10, int(limits.get("session_seconds", 900)))
         self.meta: dict = {}
         self.closed = False
         self._upsert()
@@ -69,6 +74,11 @@ class Session:
             "client_fp": self.client_fp, "meta": {**self.meta, "activity": self.activity.snapshot()},
         })
 
+    @property
+    def exhausted(self):
+        return (self.event_count >= self.event_limit or self.bytes_in+self.bytes_out >= self.byte_limit
+                or self.activity.age() >= self.age_limit*1000 or busy(self.core))
+
     def touch(self):
         self.last_activity = now()
 
@@ -80,6 +90,9 @@ class Session:
     def emit(self, event_type: str, data: dict | None = None, *, service: str | None = None,
              phase: str | None = None, origin: str = "SIMULATED", confidence: float = 0.9,
              parent: str | None = None) -> str:
+        terminal = event_type == "EXIT" or (event_type == "MC_ACTIVITY" and (data or {}).get("action") == "end")
+        if not terminal and (self.closed or self.event_count >= self.event_limit):
+            return ""
         self.seq += 1
         self.event_count += 1
         evt = {
@@ -278,7 +291,10 @@ class Session:
         meta = dict(meta or {})
         try:
             from .forensics import analyze_upload
-            meta["analysis"] = analyze_upload(data, filename, meta)
+            if len(data) <= 65536:
+                meta["analysis"] = analyze_upload(data, filename, meta)
+            else:
+                meta["analysis"] = {"skipped": "size_limit", "size": len(data)}
         except Exception as exc:
             meta["analysis_error"] = str(exc)
         up = {
@@ -294,13 +310,15 @@ class Session:
     def close(self, reason: str = "closed"):
         if self.closed:
             return
+        if self.exhausted and reason in ("closed", "handler_end", "ssh_disconnect"):
+            reason = "resource_limit"
         self.closed = True
         if getattr(self, "_mc_trace", None) is not None:
             from .mc_activity import finish
             finish(self, reason)
         self.activity.end_reason = reason if reason in (
             "closed", "handler_end", "error", "cancelled", "idle_timeout", "udp_idle",
-            "shutdown", "real-backend", "ssh_disconnect", "timeout", "disconnect") else "other"
+            "shutdown", "resource_limit", "real-backend", "ssh_disconnect", "timeout", "disconnect") else "other"
         self.emit("EXIT", {"reason": reason, "duration_ms": self.activity.age(),
                            "bytes_in": self.bytes_in, "bytes_out": self.bytes_out,
                            "reads": self.activity.reads, "writes": self.activity.writes,
@@ -318,6 +336,7 @@ class SessionManager:
         self.port_rate: dict[tuple, deque] = defaultdict(deque)
         self.reject_stats: dict[tuple, int] = defaultdict(int)
         self._last_reject_flush = now()
+        self.key_limit = max(128, int(core.settings.limits.get("rate_keys", 16384)))
         self.rejected = 0
         self.total = 0
 
@@ -325,6 +344,8 @@ class SessionManager:
         lim = self.core.settings.limits
         window = 60.0
         max_events = int(lim.get("per_ip_rate", 30))
+        if ip not in self.rate and len(self.rate) >= self.key_limit:
+            return False
         dq = self.rate[ip]
         t = now()
         while dq and t - dq[0] > window:
@@ -339,6 +360,8 @@ class SessionManager:
         limit = int(lim.get("per_ip_port_rate", 30))
         if limit <= 0:
             return True
+        if (ip, int(port)) not in self.port_rate and len(self.port_rate) >= self.key_limit:
+            return False
         dq = self.port_rate[(ip, int(port))]
         t = now()
         while dq and t - dq[0] > 60:
@@ -352,19 +375,17 @@ class SessionManager:
                     service: str, persona: "Persona", client_fp: str = "") -> Session | None:
         lim = self.core.settings.limits
         with self.lock:
-            if len(self.active) >= int(lim.get("global_sessions", 300)):
+            if busy(self.core) or len(self.active) >= int(lim.get("global_sessions", 300)):
                 self.rejected += 1
                 return None
-            if self.active_by_ip[source_ip] >= int(lim.get("per_ip_sessions", 40)):
+            if self.active_by_ip.get(source_ip, 0) >= int(lim.get("per_ip_sessions", 40)):
                 self.rejected += 1
                 return None
-            if not self._rate_ok(source_ip):
+            if not self._rate_ok(source_ip) or not self._port_rate_ok(source_ip, dest_port):
                 self.rejected += 1
-                self.reject_stats[(source_ip, dest_port, service)] += 1
-                return None
-            if not self._port_rate_ok(source_ip, dest_port):
-                self.rejected += 1
-                self.reject_stats[(source_ip, dest_port, service)] += 1
+                key = (source_ip, dest_port, service)
+                if key in self.reject_stats or len(self.reject_stats) < min(self.key_limit, 1024):
+                    self.reject_stats[key] += 1
                 return None
             s = Session(self.core, source_ip, source_port, dest_port, protocol, service, persona)
             s.client_fp = client_fp
@@ -387,7 +408,8 @@ class SessionManager:
         t = now()
         if t - self._last_reject_flush >= 60:
             self._last_reject_flush = t
-            stats, self.reject_stats = dict(self.reject_stats), defaultdict(int)
+            with self.lock:
+                stats, self.reject_stats = self.reject_stats, defaultdict(int)
             for (ip, port, svc), count in stats.items():
                 if not count:
                     continue
@@ -403,19 +425,20 @@ class SessionManager:
                     "data": {"detail": "rate_limited", "count": count,
                              "window_seconds": 60},
                 })
-        if int(t) % 30 < 2:
-            for key, dq in list(self.port_rate.items()):
-                if not dq or t - dq[-1] > 180:
-                    self.port_rate.pop(key, None)
-            for ip, dq in list(self.rate.items()):
-                if not dq or t - dq[-1] > 180:
-                    self.rate.pop(ip, None)
-        stale = [s for s in list(self.active.values()) if t - s.last_activity > timeout]
-        for s in stale:
-            self.end(s, "idle_timeout")
+        with self.lock:
+            for cache in (self.port_rate, self.rate):
+                for key, dq in list(cache.items()):
+                    if not dq or t - dq[-1] > 60:
+                        cache.pop(key, None)
+            active = list(self.active.values())
+        for s in active:
+            if s.exhausted:
+                self.end(s, "resource_limit")
+            elif t - s.last_activity > timeout:
+                self.end(s, "idle_timeout")
         # periodic upsert keeps dashboard live counters fresh
-        for s in list(self.active.values()):
-            if int(t) % 30 < 2:
+        for s in active:
+            if not s.closed and int(t) % 30 < 2:
                 s._upsert()
 
     def close_all(self):
