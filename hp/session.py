@@ -8,6 +8,7 @@ import time
 from collections import defaultdict, deque
 from typing import TYPE_CHECKING
 
+from .guard_log import note
 from .event_context import SessionActivity
 from .guards import busy
 from .util import campaign_id, event_id, iso, now, rand_id
@@ -294,6 +295,7 @@ class Session:
             if len(data) <= 65536:
                 meta["analysis"] = analyze_upload(data, filename, meta)
             else:
+                note(self.core, "analysis_skipped", self.protocol, self.dest_port)
                 meta["analysis"] = {"skipped": "size_limit", "size": len(data)}
         except Exception as exc:
             meta["analysis_error"] = str(exc)
@@ -312,6 +314,12 @@ class Session:
             return
         if self.exhausted and reason in ("closed", "handler_end", "ssh_disconnect"):
             reason = "resource_limit"
+        if reason == "resource_limit":
+            cause = ("session_events" if self.event_count >= self.event_limit else
+                     "session_bytes" if self.bytes_in+self.bytes_out >= self.byte_limit else
+                     "session_seconds" if self.activity.age() >= self.age_limit*1000 else
+                     "session_pressure")
+            note(self.core, cause, self.protocol, self.dest_port)
         self.closed = True
         if getattr(self, "_mc_trace", None) is not None:
             from .mc_activity import finish
@@ -375,15 +383,19 @@ class SessionManager:
                     service: str, persona: "Persona", client_fp: str = "") -> Session | None:
         lim = self.core.settings.limits
         with self.lock:
-            if busy(self.core) or len(self.active) >= int(lim.get("global_sessions", 300)):
+            paused = busy(self.core)
+            if paused or len(self.active) >= int(lim.get("global_sessions", 300)):
+                note(self.core, "admission" if paused else "global_limit", protocol, dest_port)
                 self.rejected += 1
                 return None
             if self.active_by_ip.get(source_ip, 0) >= int(lim.get("per_ip_sessions", 40)):
+                note(self.core, "peer_limit", protocol, dest_port)
                 self.rejected += 1
                 return None
             if not self._rate_ok(source_ip) or not self._port_rate_ok(source_ip, dest_port):
+                note(self.core, "peer_rate", protocol, dest_port)
                 self.rejected += 1
-                key = (source_ip, dest_port, service)
+                key = (source_ip, dest_port, service, protocol)
                 if key in self.reject_stats or len(self.reject_stats) < min(self.key_limit, 1024):
                     self.reject_stats[key] += 1
                 return None
@@ -410,7 +422,7 @@ class SessionManager:
             self._last_reject_flush = t
             with self.lock:
                 stats, self.reject_stats = self.reject_stats, defaultdict(int)
-            for (ip, port, svc), count in stats.items():
+            for (ip, port, svc, proto), count in stats.items():
                 if not count:
                     continue
                 persona = self.core.persona_for(ip)
@@ -418,7 +430,7 @@ class SessionManager:
                     "event_id": event_id(), "ts": now(), "ts_iso": iso(),
                     "session_id": None, "campaign_id": campaign_id(ip),
                     "source_ip": ip, "source_port": 0, "dest_port": port,
-                    "protocol": "tcp", "service_id": svc, "persona_id": persona.id,
+                    "protocol": proto, "service_id": svc, "persona_id": persona.id,
                     "host_id": persona.hostname, "event_type": "PROBE",
                     "phase": "recon", "origin": "INFERRED", "confidence": 0.7,
                     "seq": 0, "parent_event_id": None,

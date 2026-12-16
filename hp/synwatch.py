@@ -7,6 +7,7 @@ import struct
 import threading
 import time
 
+from .guard_log import note
 from .util import campaign_id, event_id, iso, now
 
 log = logging.getLogger("hp.synwatch")
@@ -87,6 +88,7 @@ class SynWatcher(threading.Thread):
         b = self.buckets.get(src)
         if b is None:
             if len(self.buckets) >= 2048:
+                note(self.core, "syn_limit", "tcp", dport)
                 return
             b = {"start": time.time(), "count": 0, "ports": set()}
             self.buckets[src] = b

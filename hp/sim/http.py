@@ -11,6 +11,7 @@ import secrets
 import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from ..guard_log import note
 from .. import mc_activity
 from ..event_context import METHODS
 from ..guards import BODY_SLOTS as _BODY_SLOTS, busy, http_limit
@@ -898,6 +899,8 @@ async def _http_loop(ctx: Ctx):
             req = await asyncio.wait_for(_read_request(ctx), 30)
         except (RequestError, asyncio.TimeoutError) as exc:
             status = getattr(exc, "code", 408)
+            reason = {408: "http_timeout", 413: "http_size", 431: "http_size", 503: "body_busy"}
+            note(ctx.core, reason.get(status, "http_invalid"), "tcp", ctx.dest_port)
             ctx.session.emit("ERROR", {"detail": "http_request_rejected", "status": status})
             ctx.http_close = True
             await _send(ctx, status, "text/plain", "Request rejected")

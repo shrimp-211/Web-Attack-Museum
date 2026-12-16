@@ -12,6 +12,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler
 
+from .guard_log import note
 from .guards import BoundedHTTPServer
 
 log = logging.getLogger("hp.metrics")
@@ -74,14 +75,16 @@ class MetricsServer(threading.Thread):
 
     def run(self):
         handler = self._handler()
+        def overloaded():
+            note(self.core, "metrics_busy", "tcp", self.port)
         try:
             host = self.core.settings.get("metrics_host", "127.0.0.1")
-            self.httpd = BoundedHTTPServer((host, self.port), handler, workers=4)
+            self.httpd = BoundedHTTPServer((host, self.port), handler, workers=4, on_busy=overloaded)
             # The packaged Prometheus uses Docker's host-gateway alias.
             gateway = os.environ.get("HP_METRICS_BRIDGE")
             if host == "127.0.0.1" and gateway and gateway not in ("0.0.0.0", host):
                 try:
-                    self.bridge = BoundedHTTPServer((gateway, self.port), handler, workers=4)
+                    self.bridge = BoundedHTTPServer((gateway, self.port), handler, workers=4, on_busy=overloaded)
                     threading.Thread(target=self.bridge.serve_forever, daemon=True).start()
                 except OSError as exc:
                     log.warning("metrics bridge disabled: %s", exc)
@@ -168,6 +171,9 @@ class MetricsServer(threading.Thread):
         add("hp_sessions_total", sessions.get("total", 0))
         add("hp_sessions_rejected", sessions.get("rejected", 0))
         add("hp_events_total", counts.get("events_total", 0))
+        guards = core.bus.guards.snapshot()
+        add("hp_guard_pending", guards["pending"])
+        add("hp_guard_observations_total", guards["total"])
         add("hp_events_queue", core.bus.q.qsize())
         add("hp_queue_estimated_bytes", core.bus.q.bytes_used)
         add("hp_storage_low", int(core.bus.disk_low()))

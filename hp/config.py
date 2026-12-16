@@ -34,6 +34,7 @@ DEFAULTS = {
         "session_events": 4096,
         "rate_keys": 16384,
         "udp_per_second": 1500,
+        "guard_interval": 10,
         "queue_items": 8192,
         "queue_bytes": 33554432,
         "min_free_bytes": 536870912,

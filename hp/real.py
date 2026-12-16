@@ -10,6 +10,7 @@ import threading
 import time
 from collections import defaultdict, deque
 
+from .guard_log import note
 from .util import campaign_id, event_id, iso, now
 
 log = logging.getLogger("hp.real")
@@ -136,6 +137,7 @@ class RealServiceCollector(threading.Thread):
                     while line and not line.endswith("\n") and not self.stop_event.is_set():
                         line = proc.stdout.readline(65537)
                     self.core.bus.dropped += 1
+                    note(self.core, "log_line")
                     continue
                 self._handle(name, line)
         except Exception:

@@ -16,6 +16,7 @@ import zipfile
 from collections import deque
 from http.server import BaseHTTPRequestHandler
 
+from .guard_log import note
 from .bus import ReadBudgetExceeded
 from .guards import BoundedHTTPServer as ThreadingHTTPServer, busy
 from pathlib import Path
@@ -138,6 +139,13 @@ a{color:var(--blue);text-decoration:none}
 #mc-feed article{display:grid;grid-template-columns:180px 190px 1fr;gap:8px 20px;padding:15px 0;border-top:1px solid var(--border);line-height:1.8;font-size:13px}
 #mc-feed article>div{overflow-wrap:anywhere}
 #mc-feed button{color:var(--blue);background:none;border:none;padding:0;cursor:pointer}
+#guard-live{padding:12px 14px;margin-bottom:14px;border:1px solid var(--border);border-left:3px solid var(--yellow);border-radius:6px;background:var(--bg)}
+#guard-live>div{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#guard-live summary{cursor:pointer;margin-top:6px}
+#guard-live ul{list-style:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:8px;padding:0;margin:10px 0 0}
+#guard-live li{background:var(--panel);padding:8px;border-radius:5px}
+.guard-line{white-space:normal;overflow-wrap:anywhere;line-height:1.7}
+.guard-line strong{color:var(--text)} .guard-line time{display:block;color:var(--muted)}
 #mc-feed button:hover{text-decoration:underline}
 #mc-feed .mc-pair{display:inline-block;margin-right:15px}
 #mc-pager{justify-content:center;align-items:center}
@@ -267,9 +275,10 @@ a{color:var(--blue);text-decoration:none}
         <input id="ev-service" aria-label="服务" placeholder="服务名">
         <input id="ev-port" aria-label="目标端口" placeholder="端口" type="number" min="1" max="65535">
         <input id="ev-phase" aria-label="阶段" placeholder="阶段">
-        <select id="ev-protocol" aria-label="协议"><option value="">全部协议</option><option>tcp</option><option>udp</option></select>
-        <select id="ev-origin" aria-label="来源"><option value="">全部来源</option><option>SIMULATED</option><option>REAL</option><option>INFERRED</option></select>
+        <select id="ev-protocol" aria-label="协议"><option value="">全部协议</option><option>tcp</option><option>udp</option><option>system</option></select>
+        <select id="ev-origin" aria-label="来源"><option value="">全部来源</option><option>SIMULATED</option><option>REAL</option><option>INFERRED</option><option>SYSTEM</option></select>
         <select id="ev-type"><option value="">全部类型</option>
+          <option value="GUARD">防护摘要</option>
           <option>MC_ACTIVITY</option><option>HTTP_RESULT</option><option>ACCESS</option><option>IMPACT</option>
           <option>EXFILTRATION</option><option>DOWNLOAD</option><option>NETWORK</option><option>RECON</option>
           <option>CONNECT</option><option>PROBE</option><option>AUTH</option><option>FILE</option>
@@ -277,6 +286,7 @@ a{color:var(--blue);text-decoration:none}
         </select>
         <button onclick="loadEvents()">查询</button>
       </div>
+      <div id="guard-live" aria-live="polite" hidden></div>
       <div id="events"></div>
     </div>
   </section>
@@ -677,6 +687,14 @@ function objOf(v){
 }
 const evValues = {success:'成功',failed:'失败',error:'错误',reply:'响应',invalid:'格式异常',denied:'拒绝',
   ignored:'未响应',seen:'收到',allowed:'模拟通过',closed:'结束',incomplete:'未完成',missing:'未找到'};
+function guardLine(d){
+  const port=d.port?' · '+d.port:'';
+  const types=Object.entries(d.types||{}).map(([k,v])=>esc(k)+' × '+esc(v)).join(' · ');
+  return `<div class="guard-line"><strong>${esc(d.label)}</strong>
+    <span class="tag yellow">${esc(d.count)} ${esc(d.unit)}</span>
+    <span class="muted">${esc(d.protocol)}${esc(port)}</span>
+    <time>${esc(fmt(d.first_ts))}${d.first_ts!==d.last_ts?' 至 '+esc(fmt(d.last_ts)):''}</time>${types?`<div class="small">${types}</div>`:''}</div>`;
+}
 function eventDetail(e){
   const x=objOf(e.context_json);
   const labels=[x.group||e.event_type,evValues[x.outcome],x.method,x.status,x.tls?'TLS':null,
@@ -686,7 +704,8 @@ function eventDetail(e){
     x.handler_ms!=null?'处理 '+x.handler_ms+' ms':null];
   const meta={事件:e.event_id,上一事件:x.previous_id,关联事件:e.parent_event_id,来源:e.origin,
     阶段:e.phase,置信度:e.confidence,哈希:e.evidence_hash,记录字段数:x.fields};
-  return `<div>${labels.filter(Boolean).map(v=>`<span class="tag">${esc(v)}</span>`).join('')}</div>
+  const guard=e.event_type==='GUARD'?guardLine(objOf(e.data)):'';
+  return `${guard}<div>${labels.filter(Boolean).map(v=>`<span class="tag">${esc(v)}</span>`).join('')}</div>
     <details><summary>记录详情${e.truncated?'（只显示开头）':''}</summary>
     <div class="small mono">${kv(Object.fromEntries(Object.entries(meta).filter(([,v])=>v!=null)))}</div>
     <pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(e.data)}</pre></details>`;
@@ -722,7 +741,25 @@ async function openSession(id,after=0){
 }
 function closeModal(){ ++sessionView; $('#modal').classList.remove('open'); }
 
+let eventView=0;
+async function loadGuardLog(view){
+  const el=$('#guard-live');
+  try{
+    const d=await api('/api/guards');
+    if(view!==eventView) return;
+    el.hidden=!d.pending && $('#ev-type').value!=='GUARD';
+    const open=el.querySelector('details')?.open;
+    el.innerHTML=`<div><strong>防护摘要</strong><span class="tag ${d.pending?'yellow':'green'}">${d.pending?'等待写入':'暂无待写入记录'}</span>
+      <span class="small muted">全局汇总 · 通常每 ${esc(d.interval)} 秒写入 · 下表仅显示已保存的事件</span></div>
+      ${d.rows.length?`<details ${open?'open':''}><summary class="small">查看待写入的 ${d.rows.length} 组记录</summary>
+        <ul>${d.rows.map(row=>`<li>${guardLine(row)}</li>`).join('')}</ul></details>`:''}`;
+  }catch{
+    if(view===eventView){el.hidden=false;el.textContent='暂时无法获取待写入的防护摘要。'}
+  }
+}
 async function loadEvents(){
+  const view=++eventView;
+  loadGuardLog(view);
   const params=new URLSearchParams({limit:400});
   for(const key of ['ip','type','service','origin','protocol','port','phase']){
     const v=$('#ev-'+key).value.trim();
@@ -730,12 +767,13 @@ async function loadEvents(){
   }
   try{
     const d=await api('/api/events?'+params);
+    if(view!==eventView) return;
     $('#events').innerHTML=`<table><tr><th>时间</th><th>来源</th><th>端口</th><th>服务</th><th>类型</th><th>会话</th><th>活动</th></tr>` +
-      d.events.map(e=>`<tr><td class="mono">${esc(fmt(e.ts))}</td><td class="mono">${esc(e.source_ip)}</td><td>${esc(e.dest_port)} / ${esc(e.protocol)}</td>
+      d.events.map(e=>`<tr><td class="mono">${esc(fmt(e.ts))}</td><td class="mono">${esc(e.source_ip||'—')}</td><td>${esc(e.dest_port??'—')} / ${esc(e.protocol)}</td>
         <td>${esc(e.service_id)}</td><td><span class="tag">${esc(e.event_type)}</span><br>${esc(e.origin)} · ${esc(e.phase)}</td>
         <td>${e.session_id?`<button class="btn" data-sid="${esc(e.session_id)}">${esc(e.session_id.slice(0,12))}</button>`:'—'}</td>
         <td class="small">${eventDetail(e)}</td></tr>`).join('') + '</table>';
-  }catch{ $('#events').textContent='查询未完成，请检查筛选条件。'; }
+  }catch{ if(view===eventView) $('#events').textContent='查询未完成，请检查筛选条件。'; }
 }
 $('#events').onclick=e=>{
   const b=e.target.closest('button[data-sid]');
@@ -832,7 +870,7 @@ async function loadStatus(){
   const mib=n=>(Number(n)/1048576).toFixed(1);
   $('#status').innerHTML = `<p role="status"><span class="tag ${reason?'red':'green'}">${reason?'暂停接入':'正常接入'}</span> ${reason}</p>
     <p>写入队列 ${d.bus_queue} / ${d.bus_queue_capacity} 条 · 估算 ${mib(d.bus_queue_bytes)} / ${mib(d.bus_bytes_capacity)} MiB</p>
-    <p>丢弃 ${d.events_dropped} · 写入失败 ${d.writer_failures} · UDP 限流 ${d.udp_throttled}</p>
+    <p>丢弃 ${d.events_dropped} · 写入失败 ${d.writer_failures} · UDP 限流 ${d.udp_throttled} · 防护摘要待写入计数 ${d.guard_pending}</p>
     <details><summary>完整状态</summary><pre>${esc(JSON.stringify(d, null, 2))}</pre></details>`;
 }
 
@@ -1458,7 +1496,8 @@ class WebConsole:
     def start(self):
         handler = make_handler(self.core, self.token)
         try:
-            self.httpd = ThreadingHTTPServer((self.host, self.port), handler)
+            self.httpd = ThreadingHTTPServer((self.host, self.port), handler,
+                on_busy=lambda: note(self.core, "console_busy", "tcp", self.port))
             self.httpd.daemon_threads = True
             self.thread = threading.Thread(target=self.httpd.serve_forever, name="hp-web", daemon=True)
             self.thread.start()
@@ -1550,6 +1589,7 @@ def make_handler(core, token):
 
         def _login(self, supplied):
             if not self._verify(supplied):
+                note(core, "console_auth", "tcp", self.server.server_port)
                 self._send(401, LOGIN_HTML.replace("__ERROR__", '<div class="err">Token 无效</div>').encode(),
                            "text/html; charset=utf-8")
                 return
@@ -1606,6 +1646,7 @@ def make_handler(core, token):
                 page = APP_HTML if authed else LOGIN_HTML.replace("__ERROR__", "")
                 return self._send(200, page.encode(), "text/html; charset=utf-8")
             if not authed:
+                note(core, "console_auth", "tcp", self.server.server_port)
                 return self._json(401, {"ok": False, "error": "unauthorized"})
             if "limit" in q and not 1 <= int(q["limit"][0]) <= 3000:
                 raise RequestError(400)
@@ -1641,10 +1682,14 @@ def make_handler(core, token):
             try:
                 self._dispatch(self.command == "POST")
             except RequestError as exc:
+                reason = {403: "console_forbidden", 429: "console_rate", 503: "console_busy"}
+                note(core, reason.get(exc.status, "console_invalid"), "tcp", self.server.server_port)
                 self._json(exc.status, {"ok": False, "error": "request rejected"})
             except (ValueError, RecursionError, OverflowError):
+                note(core, "console_invalid", "tcp", self.server.server_port)
                 self._json(400, {"ok": False, "error": "invalid request"})
             except ReadBudgetExceeded:
+                note(core, "console_busy", "tcp", self.server.server_port)
                 self._json(413, {"ok": False, "error": "结果过大，请缩小查询范围"})
             except sqlite3.OperationalError:
                 self._json(503, {"ok": False, "error": "query unavailable"})
@@ -1658,7 +1703,12 @@ def make_handler(core, token):
 
         # ---- API ---------------------------------------------------------
         def _api_get(self, path: str, q: dict):
-            if path == "/api/overview":
+            if path == "/api/guards":
+                guards = getattr(getattr(core, "bus", None), "guards", None)
+                if guards is None:
+                    return self._json(503, {"error": "guard log unavailable"})
+                self._json(200, guards.snapshot())
+            elif path == "/api/overview":
                 ov = reader.overview()
                 ov["host"] = self._hostname()
                 ov["persona_count"] = len(core.personas)
@@ -2055,6 +2105,7 @@ def make_handler(core, token):
                     "total_sessions": counts["total"],
                     "bus_queue": core.bus.q.qsize(),
                     "bus_queue_bytes": core.bus.q.bytes_used,
+                    "guard_pending": core.bus.guards.snapshot()["pending"],
                     "bus_queue_capacity": core.bus.q.maxsize,
                     "bus_bytes_capacity": core.bus.q.capacity,
                     "udp_throttled": getattr(getattr(core.dispatcher, "_udp", None), "throttled", 0),

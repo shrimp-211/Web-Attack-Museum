@@ -4,8 +4,13 @@ from __future__ import annotations
 import json
 import struct
 
+from ..guard_log import note
+
 
 def _event(ctx, protocol, action, status, **fields):
+    if status in ("invalid", "incomplete", "error"):
+        note(getattr(ctx, "core", None), "protocol_invalid", getattr(ctx.session, "protocol", "system"),
+             getattr(ctx.session, "dest_port", None))
     ctx.session.emit("PROBE", {"protocol": protocol, "action": action, "result": status, **fields})
 
 

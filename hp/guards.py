@@ -11,13 +11,16 @@ class BoundedHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 32
 
-    def __init__(self, *args, workers=12, **kwargs):
+    def __init__(self, *args, workers=12, on_busy=None, **kwargs):
+        self.on_busy = on_busy
         self.slots = threading.BoundedSemaphore(workers)
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
             self.shutdown_request(request)
+            if self.on_busy:
+                self.on_busy()
             return
         try:
             request.settimeout(10)
