@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark">
+<title>攻击观测站 · Web Attack Museum</title>
+<link rel="icon" href="/mark.svg">
+<link rel="stylesheet" href="/museum.css">
+<script defer src="/museum.js"></script>
+</head>
+<body>
+<header><div class="wrap top">
+  <div class="brand"><img src="/mark.svg" width="35" height="39" alt="">Web Attack Museum</div>
+  <span class="stamp" id="status" role="status">读取快照中</span>
+  <button id="about" class="plain"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-5m0-3v.1"/></svg>统计说明</button>
+</div></header>
+<main class="wrap">
+  <section class="hero" aria-labelledby="title">
+    <div class="globe" aria-hidden="true"></div>
+    <div class="line"><h1 id="title">攻击观测站</h1>
+      <div class="toggle" id="period" role="group" aria-label="统计周期">
+        <button aria-pressed="true">24 小时</button><button aria-pressed="false">7 天</button><button aria-pressed="false">30 天</button>
+      </div>
+    </div>
+    <div class="total"><strong id="total">—</strong><span>次攻击告警</span></div>
+    <div id="window">仅展示经过脱敏的汇总统计</div>
+    <dl class="metrics">
+      <div><dt><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>独立来源 IP</dt><dd id="sources">—</dd></div>
+      <div><dt><svg viewBox="0 0 24 24"><path d="M10 4 2 18q-1 2 2 2h16q3 0 2-2L14 4q-2-3-4 0ZM12 10v4m0 3v.1"/></svg>高危及以上</dt><dd id="high">—</dd></div>
+      <div><dt><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg>攻击类型</dt><dd id="type-count">—</dd></div>
+    </dl>
+  </section>
+  <p role="alert" id="notice" hidden></p>
+  <div class="panels">
+    <section class="panel trend">
+      <div class="heading"><h2><svg viewBox="0 0 24 24"><path d="M2 13h5l4-10 4 18 3-8h4"/></svg>攻击趋势</h2>
+        <div class="toggle" id="mode" role="group" aria-label="告警等级"><button aria-pressed="true">全部告警</button><button aria-pressed="false">高危及以上</button></div>
+      </div>
+      <p class="subtitle" id="peak">按统计周期汇总</p>
+      <div class="canvas-box"><canvas id="chart" tabindex="0" role="img" aria-label="告警趋势，左右方向键查看各时段"></canvas></div>
+      <div id="point" class="sr" aria-live="polite"></div>
+    </section>
+    <section class="panel dist"><div class="heading"><h2><svg viewBox="0 0 24 24"><path d="M10 3a9 9 0 1 0 11 11H10ZM14 2v8h8a9 9 0 0 0-8-8Z"/></svg>攻击类型分布</h2><span class="hint">点击类型查看详情</span></div>
+      <div class="breakdown"><div class="ring"><svg viewBox="0 0 200 200" aria-hidden="true" id="donut"></svg>
+        <div><strong id="ringTotal">—</strong><span>告警总数</span></div></div>
+        <div id="legend"></div>
+      </div>
+    </section>
+    <section class="panel"><div class="heading"><h2><svg viewBox="0 0 24 24"><path d="m12 2 9 4v6q0 6-9 10-9-4-9-10V6ZM12 8v4m0 4v.1"/></svg>风险等级</h2><span class="hint">按告警次数</span></div>
+      <div id="levels"><div class="ruler"></div></div>
+    </section>
+    <section class="panel"><div class="heading"><h2><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></svg>活跃时段</h2><span class="hint">北京时间</span></div>
+      <p id="hour-label" class="subtitle" aria-live="polite">按一天中的小时合并</p>
+      <div id="hours"></div><div class="ticks"><span>00</span><span>06</span><span>12</span><span>18</span><span>24</span></div>
+    </section>
+  </div>
+</main>
+<footer class="wrap"><span>Web Attack Museum</span><span>仅展示延迟汇总数据 · 地球连线为示意图</span></footer>
+<dialog id="info" aria-labelledby="modal-title">
+  <form method="dialog"><button aria-label="关闭" class="close">×</button></form>
+  <h2 id="modal-title"></h2><div id="detail"></div>
+</dialog>
+</body>
+</html>
