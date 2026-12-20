@@ -99,6 +99,7 @@ class Dispatcher:
         self.core = core
         self.servers: list[asyncio.AbstractServer] = []
         self.tasks: set[asyncio.Task] = set()
+        self._closing = False
         self._ssl: ssl.SSLContext | None = None
         self._udp: UDPDispatcher | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -128,7 +129,10 @@ class Dispatcher:
         self._udp = UDPDispatcher(self)
         self._udp.start()
 
-    async def _client_cb(self, reader, writer):
+    async def _client_cb(self, reader, writer, forced_port=None):
+        if self._closing:
+            writer.close()
+            return
         limits = self.core.settings.limits
         full = len(self.tasks) >= int(limits.get("global_sessions", 500))
         if full or busy(self.core):
@@ -136,15 +140,16 @@ class Dispatcher:
             self.core.sessions.rejected += 1
             writer.close()
             return
-        async def serve():
-            try:
-                await asyncio.wait_for(self._handle(reader, writer),
-                                       max(10, int(limits.get("session_seconds", 900))))
-            except asyncio.TimeoutError:
-                writer.close()
-        task = asyncio.create_task(serve())
+        task = asyncio.current_task()
         self.tasks.add(task)
-        task.add_done_callback(self.tasks.discard)
+        try:
+            await asyncio.wait_for(self._handle(reader, writer, forced_port),
+                                   max(10, int(limits.get("session_seconds", 900))))
+        except asyncio.TimeoutError:
+            writer.close()
+        finally:
+            self.tasks.discard(task)
+            writer.close()
 
     async def _handle(self, reader, writer, forced_port: int | None = None):
         sess = None
@@ -356,11 +361,26 @@ class Dispatcher:
 
     async def start_test_listener(self, simulated_port: int, host: str = "127.0.0.1") -> int:
         srv = await asyncio.start_server(
-            lambda r, w: self._handle(r, w, forced_port=simulated_port), host, 0)
+            lambda r, w: self._client_cb(r, w, forced_port=simulated_port), host, 0)
         self.servers.append(srv)
         return srv.sockets[0].getsockname()[1]
 
+    async def aclose(self):
+        self.stop()
+        if self.tasks:
+            _, pending = await asyncio.wait(tuple(self.tasks), timeout=5)
+            if pending:
+                log.warning("%d connection tasks still stopping", len(pending))
+        for server in self.servers:
+            try:
+                await asyncio.wait_for(server.wait_closed(), timeout=1)
+            except asyncio.TimeoutError:
+                log.warning("listener close timed out")
+
     def stop(self):
+        if self._closing:
+            return
+        self._closing = True
         for task in list(self.tasks):
             task.cancel()
         for s in self.servers:

@@ -125,10 +125,11 @@ class SSHServerInterface(paramiko.ServerInterface):
 
 
 class SSHListener(threading.Thread):
-    def __init__(self, core, port: int):
+    def __init__(self, core, port: int, *, host: str = "0.0.0.0"):
         super().__init__(name=f"hp-ssh-{port}", daemon=True)
         self.core = core
         self.port = port
+        self.host = host
         self.bound_port = None
         self.slots = threading.BoundedSemaphore(24)
         self.sock: socket.socket | None = None
@@ -138,11 +139,11 @@ class SSHListener(threading.Thread):
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(("0.0.0.0", self.port))
-            self.bound_port = s.getsockname()[1]
+            s.bind((self.host, self.port))
             s.listen(128)
             s.settimeout(1.0)
             self.sock = s
+            self.bound_port = s.getsockname()[1]
         except OSError as exc:
             log.warning("SSH listener :%d failed: %s", self.port, exc)
             return

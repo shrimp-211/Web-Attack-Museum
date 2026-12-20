@@ -122,7 +122,7 @@ nft list tables | grep hp_ || true
 
 if [ "$RUN_SELFTEST" = "1" ]; then
   log "running self-test"
-  cd "$INSTALL_DIR" && "$INSTALL_DIR/venv/bin/python" -m tests.selftest
+  cd "$INSTALL_DIR" && "$INSTALL_DIR/venv/bin/python" "$INSTALL_DIR/tests/selftest.py"
 fi
 
 cat <<EOF

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import queue
 import shutil
@@ -9,6 +11,7 @@ import sys
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 from .event_context import describe
@@ -16,6 +19,8 @@ from .guard_log import GuardLog
 # Preserve the public imports used by existing plugins and tools.
 from .reader import ReadBudgetExceeded, Reader
 from .util import canonical, sha256_hex, now
+
+log = logging.getLogger("hp.bus")
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -161,6 +166,7 @@ CREATE TABLE IF NOT EXISTS findings (
 );
 CREATE INDEX IF NOT EXISTS idx_findings_campaign ON findings(campaign_id);
 CREATE INDEX IF NOT EXISTS idx_findings_created ON findings(created);
+CREATE INDEX IF NOT EXISTS idx_findings_dedupe ON findings(dedupe);
 
 CREATE TABLE IF NOT EXISTS uploads (
     upload_id TEXT PRIMARY KEY,
@@ -265,9 +271,12 @@ class BudgetQueue(queue.Queue):
         self.capacity = capacity
         self.bytes_used = 0
 
-    def offer(self, item):
+    def offer(self, item, stopped=None):
         size = _weight(item)
         with self.not_full:
+            # Serialize admission with stop(), including producers still sizing an item.
+            if stopped is not None and stopped.is_set():
+                return False
             if self._qsize() >= self.maxsize or size+self.bytes_used > self.capacity:
                 return False
             self._put((size, item))
@@ -297,6 +306,7 @@ class EventBus:
         self._pause_until = 0.0
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        self._lifecycle = threading.Lock()
         self._db: sqlite3.Connection | None = None
         self._journal = None
         self._journal_day = ""
@@ -307,6 +317,18 @@ class EventBus:
 
     # ---- lifecycle -------------------------------------------------------
     def start(self):
+        with self._lifecycle:
+            if self._thread and self._thread.is_alive():
+                return
+            try:
+                self._start()
+            except Exception:
+                self._stop.set()
+                self._thread = None
+                self._close()
+                raise
+
+    def _start(self):
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.events_dir.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=30)
@@ -319,56 +341,79 @@ class EventBus:
         self._db.commit()
         self._last_hash = self._recover_last_hash()
         self._open_journal(now())
+        self._stop.clear()
         self._thread = threading.Thread(target=self._writer_loop, name="hp-event-writer", daemon=True)
         self._thread.start()
 
     def stop(self):
-        self._stop.set()
-        if self._thread:
-            # Drain the complete queue before closing SQLite/journal handles.
-            self._thread.join(timeout=300)
+        with self._lifecycle:
+            with self.q.mutex:
+                self._stop.set()
+            if self._thread:
+                self._thread.join(timeout=300)
+                if self._thread.is_alive():
+                    # Never close a connection that the writer is still using.
+                    raise TimeoutError("event writer has not drained")
+                self._thread = None
+            self._close()
+
+    def _close(self):
         if self._db:
-            self._db.commit()
             self._db.close()
             self._db = None
         if self._journal:
             self._journal.close()
+            self._journal = None
 
     def _recover_last_hash(self) -> str:
-        files = sorted(self.events_dir.glob("events-*.jsonl"))
-        for f in reversed(files):
-            try:
-                with open(f, "rb") as fh:
-                    fh.seek(0, os.SEEK_END)
-                    size = fh.tell()
-                    back = min(size, 65536)
-                    while back < min(size, self.q.capacity):
-                        fh.seek(size-back)
-                        if b"\n" in fh.read(back).rstrip(b"\n"):
-                            break
-                        back = min(size, self.q.capacity, back*2)
-                    fh.seek(size - back)
-                    chunk = fh.read().decode("utf-8", "ignore").strip().splitlines()
-                for line in reversed(chunk):
-                    if line.strip():
+        # Read complete records backwards. A torn tail must not obscure a
+        # preceding large record or silently cause a new zero-hash chain.
+        files = sorted(self.events_dir.glob("events-" + "[0-9]" * 8 + ".jsonl"))
+        self._journal_day = files[-1].stem.removeprefix("events-") if files else ""
+        for path in reversed(files):
+            with path.open("rb") as source:
+                size = source.seek(0, os.SEEK_END)
+                back = min(size, 65536)
+                # The queue budget may have been reduced since the last run.
+                limit = min(size, max(8 * 1024 * 1024, self.q.capacity))
+                while back:
+                    source.seek(size - back)
+                    raw = source.read(back)
+                    if back < size:
+                        raw = raw.partition(b"\n")[2]
+                    for line in reversed(raw.splitlines()):
                         try:
                             obj = json.loads(line)
-                        except ValueError:
+                        except (ValueError, RecursionError):
                             continue
-                        return obj.get("hash", self._last_hash)
-            except Exception:
-                continue
+                        digest = obj.get("hash") if isinstance(obj, dict) else None
+                        if (isinstance(digest, str) and len(digest) == 64
+                                and all(c in "0123456789abcdef" for c in digest)):
+                            return digest
+                    if back >= limit:
+                        if back < size:
+                            raise ValueError("no complete journal record within recovery budget")
+                        break
+                    back = min(limit, back * 2)
         return "0" * 64
 
     def _open_journal(self, ts: float):
-        day = time.strftime("%Y%m%d", time.gmtime(ts))
-        if self._journal and day == self._journal_day:
+        # Never go back to a previous file when delayed events arrive after UTC midnight.
+        day = max(self._journal_day, time.strftime("%Y%m%d", time.gmtime(ts)))
+        if self._journal and not self._journal.closed and day == self._journal_day:
             return
         if self._journal:
             self._journal.close()
         self.events_dir.mkdir(parents=True, exist_ok=True)
         path = self.events_dir / f"events-{day}.jsonl"
-        self._journal = open(path, "ab")
+        self._journal = open(path, "a+b")
+        if self._journal.seek(0, os.SEEK_END):
+            self._journal.seek(-1, os.SEEK_END)
+            if self._journal.read(1) != b"\n":
+                # Keep every original byte. Verification still flags a damaged
+                # fragment, but the next record will have its own JSONL line.
+                self._journal.write(b"\n")
+                self._journal.flush()
         self._journal_day = day
 
     # ---- produce ---------------------------------------------------------
@@ -393,12 +438,15 @@ class EventBus:
 
     def submit(self, item: dict):
         # Never wait on disk or a stalled consumer while holding the session lock.
+        if not isinstance(item, dict):
+            self._lost("writer_failure", {})
+            return False
         if self.disk_low():
             reason = "storage_low"
         elif self._stop.is_set() or time.monotonic() < self._pause_until:
             reason = "writer_paused"
-        elif not self.q.offer(item):
-            reason = "queue_full"
+        elif not self.q.offer(item, self._stop):
+            reason = "writer_paused" if self._stop.is_set() else "queue_full"
         else:
             return True
         self._lost(reason, item)
@@ -541,156 +589,193 @@ class EventBus:
     def _apply_batch(self, db: sqlite3.Connection, batch: list[dict], *, guard_batch=False) -> int:
         event_rows = []
         for item in batch:
-            kind = item.get("kind")
-            if kind == "event":
-                evt = item["event"]
-                digest = item.get("_journaled") if guard_batch else None
-                if digest is None:
-                    with self._lock:
-                        body = {k: v for k, v in evt.items() if k != "evidence_hash"}
-                        prev = self._last_hash
-                        digest = sha256_hex(prev.encode() + canonical(body))
-                        evt["evidence_hash"] = digest
-                        self._open_journal(evt["ts"])
-                        line = json.dumps({"prev_hash": prev, "hash": digest, "event": evt},
-                                          ensure_ascii=False, separators=(",", ":"))
-                        self._journal.write((line + "\n").encode("utf-8"))
-                        self._last_hash = digest
-                    if guard_batch:
-                        item["_journaled"] = digest
-                event_rows.append((
-                    evt["event_id"], evt["ts"], evt.get("ts_iso"), evt.get("session_id"),
-                    evt.get("campaign_id"), evt.get("source_ip"), evt.get("source_port"),
-                    evt.get("dest_port"), evt.get("protocol"), evt.get("service_id"),
-                    evt.get("persona_id"), evt.get("event_type"), evt.get("phase"),
-                    evt.get("origin"), evt.get("confidence"), evt.get("seq"),
-                    evt.get("parent_event_id"),
-                    json.dumps(evt.get("data", {}), ensure_ascii=False), digest,
-                    json.dumps(evt.get("context", {}), ensure_ascii=False, separators=(",", ":")),
-                ))
-            elif kind == "session":
-                r = item["row"]
-                db.execute("""INSERT INTO sessions (session_id,campaign_id,source_ip,source_port,dest_port,
-                    protocol,service_id,persona_id,started,ended,status,event_count,auth_ok,auth_fail,
-                    cmd_count,bytes_in,bytes_out,client_fp,meta)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT(session_id) DO UPDATE SET ended=excluded.ended,status=excluded.status,
-                    service_id=excluded.service_id, event_count=excluded.event_count,
-                    auth_ok=excluded.auth_ok,auth_fail=excluded.auth_fail,
-                    cmd_count=excluded.cmd_count,bytes_in=excluded.bytes_in,bytes_out=excluded.bytes_out,
-                    client_fp=excluded.client_fp,meta=excluded.meta""",
-                    (r["session_id"], r.get("campaign_id"), r.get("source_ip"), r.get("source_port"),
-                     r.get("dest_port"), r.get("protocol"), r.get("service_id"), r.get("persona_id"),
-                     r.get("started"), r.get("ended"), r.get("status"), r.get("event_count", 0),
-                     r.get("auth_ok", 0), r.get("auth_fail", 0), r.get("cmd_count", 0),
-                     r.get("bytes_in", 0), r.get("bytes_out", 0), r.get("client_fp"),
-                     json.dumps(r.get("meta", {}), ensure_ascii=False)))
-            elif kind == "credential":
-                r = item["row"]
-                db.execute("""INSERT INTO credentials (credential_id,session_id,campaign_id,source_ip,
-                    username,service_id,credential_type,capture_ts,source_event_id,password_hmac,
-                    encrypted_ref,synthetic,source_lure,meta) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT(credential_id) DO NOTHING""",
-                    (r["credential_id"], r.get("session_id"), r.get("campaign_id"), r.get("source_ip"),
-                     r.get("username"), r.get("service_id"), r.get("credential_type"),
-                     r.get("capture_ts"), r.get("source_event_id"), r.get("password_hmac"),
-                     r.get("encrypted_ref"), r.get("synthetic", 0), r.get("source_lure"),
-                     json.dumps(r.get("meta", {}), ensure_ascii=False)))
-            elif kind == "decoy":
-                r = item["row"]
-                db.execute("INSERT INTO decoys (lure_id,persona_id,path,kind,description,created) "
-                           "VALUES (?,?,?,?,?,?) ON CONFLICT(lure_id) DO NOTHING",
-                           (r["lure_id"], r["persona_id"], r["path"], r["kind"],
-                            r["description"], r["created"]))
-            elif kind == "trigger":
-                db.execute("INSERT INTO decoy_triggers (lure_id,session_id,source_ip,ts,action,meta) VALUES (?,?,?,?,?,?)",
-                           (item["lure_id"], item["session_id"], item["source_ip"], item["ts"],
-                            item["action"], item["meta"]))
-                db.execute("UPDATE decoys SET trigger_count=trigger_count+1 WHERE lure_id=?", (item["lure_id"],))
-            elif kind == "command":
-                db.execute("INSERT INTO commands (session_id,ts,cmd,output,attack_id) VALUES (?,?,?,?,?)",
-                           (item["session_id"], item["ts"], item["cmd"], item["output"], item["attack_id"]))
-            elif kind == "finding":
-                r = item["row"]
-                db.execute("""INSERT INTO findings (finding_id,campaign_id,session_id,source_ip,rule,
-                    severity,attack_id,created,evidence,detail,dedupe) VALUES (?,?,?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT(finding_id) DO NOTHING""",
-                    (r["finding_id"], r.get("campaign_id"), r.get("session_id"), r.get("source_ip"),
-                     r.get("rule"), r.get("severity"), r.get("attack_id"), r.get("created", now()),
-                     json.dumps(r.get("evidence", {}), ensure_ascii=False), r.get("detail", ""),
-                     r.get("dedupe")))
-            elif kind == "upload":
-                r = item["row"]
-                db.execute("""INSERT INTO uploads (upload_id,session_id,filename,size,sha256,stored_ref,
-                    created,source_ip,service_id,meta) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(upload_id) DO NOTHING""",
-                    (r["upload_id"], r.get("session_id"), r.get("filename"), r.get("size"),
-                     r.get("sha256"), r.get("stored_ref"), r.get("created", now()),
-                     r.get("source_ip"), r.get("service_id"),
-                     json.dumps(r.get("meta", {}), ensure_ascii=False)))
-            elif kind == "cred_delete":
-                db.execute("DELETE FROM credentials WHERE credential_id=? AND synthetic=0",
-                           (item["credential_id"],))
-            elif kind == "ai":
-                r = item["row"]
-                db.execute("INSERT INTO ai_reports (ai_id,campaign_id,created,provider,model,content,evidence_hash) "
-                           "VALUES (?,?,?,?,?,?,?) ON CONFLICT(ai_id) DO NOTHING",
-                           (r["ai_id"], r["campaign_id"], r["created"], r["provider"],
-                            r["model"], r["content"], r["evidence_hash"]))
-            elif kind == "detection":
-                r = item["row"]
-                db.execute("""INSERT INTO protocol_detections (detection_id,ts,session_id,source_ip,
-                    dest_port,service,confidence,source,provider,model,reason,event_id)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(detection_id) DO NOTHING""",
-                    (r["detection_id"], r["ts"], r["session_id"], r["source_ip"],
-                     r["dest_port"], r["service"], r["confidence"], r["source"],
-                     r["provider"], r["model"], r["reason"], r["event_id"]))
-            elif kind == "llm_cache":
-                r = item["row"]
-                db.execute("""INSERT INTO llm_cache (key,response_b64,protocol_guess,confidence,
-                    reasoning,next_action,provider,model,created,hits) VALUES (?,?,?,?,?,?,?,?,?,0)
-                    ON CONFLICT(key) DO UPDATE SET response_b64=excluded.response_b64,
-                    protocol_guess=excluded.protocol_guess, confidence=excluded.confidence,
-                    reasoning=excluded.reasoning, next_action=excluded.next_action,
-                    provider=excluded.provider, model=excluded.model, created=excluded.created""",
-                    (r["key"], r["response_b64"], r["protocol_guess"], r["confidence"],
-                     r["reasoning"], r["next_action"], r["provider"], r["model"],
-                     r["created"]))
-            elif kind == "llm_unknown":
-                r = item["row"]
-                db.execute("""INSERT INTO llm_unknown (record_id,ts,session_id,source_ip,dest_port,
-                    persona_id,protocol_guess,request_b64,response_b64,confidence,provider,model,
-                    latency_ms,cached,reasoning,event_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT(record_id) DO NOTHING""",
-                    (r["record_id"], r["ts"], r["session_id"], r["source_ip"], r["dest_port"],
-                     r["persona_id"], r["protocol_guess"], r["request_b64"], r["response_b64"],
-                     r["confidence"], r["provider"], r["model"], r["latency_ms"],
-                     r["cached"], r["reasoning"], r["event_id"]))
-            elif kind == "auth_binding":
-                r = item["row"]
-                db.execute("""INSERT INTO auth_bindings
-                    (source_ip,service,password_hmac,username,created)
-                    VALUES (?,?,?,?,?) ON CONFLICT(source_ip,service) DO NOTHING""",
-                    (r["source_ip"], r["service"], r["password_hmac"],
-                     r.get("username", ""), now()))
-            elif kind == "audit":
-                r = item["row"]
-                db.execute("INSERT INTO audit (ts,actor,action,detail) VALUES (?,?,?,?)",
-                           (r["ts"], r["actor"], r["action"], r["detail"]))
+            try:
+                if item.get("kind") == "event":
+                    event_rows.append(self._event_row(item, guard_batch))
+                else:
+                    if "row" in item and not isinstance(item["row"], dict):
+                        raise TypeError("invalid row")
+                    self._apply_row(db, item)
+            except (KeyError, ValueError, TypeError, OverflowError, RecursionError,
+                    sqlite3.IntegrityError, sqlite3.DataError, sqlite3.InterfaceError,
+                    sqlite3.ProgrammingError) as exc:
+                # Reject malformed input locally. I/O, locks and transaction errors
+                # must still propagate to the batch rollback and pressure handling.
+                if guard_batch or (isinstance(exc, (sqlite3.ProgrammingError, sqlite3.InterfaceError))
+                                   and not str(exc).startswith("Error binding parameter")):
+                    raise
+                self.failures += 1
+                self._lost("writer_failure", item)
+                if self.failures == 1:
+                    log.warning("invalid writer record (%s)", type(exc).__name__)
         if event_rows:
-            db.executemany("INSERT OR IGNORE INTO events (event_id,ts,ts_iso,session_id,campaign_id,source_ip,source_port,dest_port,protocol,service_id,persona_id,event_type,phase,origin,confidence,seq,parent_event_id,data,evidence_hash,context_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", event_rows)
+            db.executemany("""INSERT OR IGNORE INTO events
+                (event_id,ts,ts_iso,session_id,campaign_id,source_ip,source_port,dest_port,protocol,
+                 service_id,persona_id,event_type,phase,origin,confidence,seq,parent_event_id,data,
+                 evidence_hash,context_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", event_rows)
         return len(event_rows)
+
+    def _event_row(self, item, guard_batch):
+        evt = item["event"]
+        if not isinstance(evt, dict) or not isinstance(evt.get("event_id"), str):
+            raise ValueError("invalid event")
+        ts = evt["ts"]
+        if not isinstance(ts, (int, float)) or not math.isfinite(ts) or not 0 <= ts < 253402300800:
+            raise ValueError("invalid event time")
+        fields = (evt["event_id"], ts, evt.get("ts_iso"), evt.get("session_id"),
+                  evt.get("campaign_id"), evt.get("source_ip"), evt.get("source_port"),
+                  evt.get("dest_port"), evt.get("protocol"), evt.get("service_id"),
+                  evt.get("persona_id"), evt.get("event_type"), evt.get("phase"),
+                  evt.get("origin"), evt.get("confidence"), evt.get("seq"), evt.get("parent_event_id"))
+        for value in fields:
+            if value is not None and not isinstance(value, (str, int, float)):
+                raise TypeError("invalid event column")
+            if isinstance(value, int) and not -(2**63) <= value < 2**63:
+                raise OverflowError("event column out of SQLite range")
+        data = json.dumps(evt.get("data", {}), ensure_ascii=False)
+        context = json.dumps(evt.get("context", {}), ensure_ascii=False, separators=(",", ":"))
+        digest = item.get("_journaled") if guard_batch else None
+        if digest is None:
+            with self._lock:
+                body = {k: v for k, v in evt.items() if k != "evidence_hash"}
+                prev = self._last_hash
+                digest = sha256_hex(prev.encode() + canonical(body))
+                evt["evidence_hash"] = digest
+                line = json.dumps({"prev_hash": prev, "hash": digest, "event": evt},
+                                  ensure_ascii=False, separators=(",", ":"))
+                self._open_journal(ts)
+                self._journal.write((line + "\n").encode("utf-8"))
+                self._last_hash = digest
+            if guard_batch:
+                item["_journaled"] = digest
+        return (*fields, data, digest, context)
+
+    def _apply_row(self, db, item):
+        kind = item.get("kind")
+        if kind == "session":
+            r = item["row"]
+            db.execute("""INSERT INTO sessions (session_id,campaign_id,source_ip,source_port,dest_port,
+                protocol,service_id,persona_id,started,ended,status,event_count,auth_ok,auth_fail,
+                cmd_count,bytes_in,bytes_out,client_fp,meta)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(session_id) DO UPDATE SET ended=excluded.ended,status=excluded.status,
+                service_id=excluded.service_id, event_count=excluded.event_count,
+                auth_ok=excluded.auth_ok,auth_fail=excluded.auth_fail,
+                cmd_count=excluded.cmd_count,bytes_in=excluded.bytes_in,bytes_out=excluded.bytes_out,
+                client_fp=excluded.client_fp,meta=excluded.meta""",
+                (r["session_id"], r.get("campaign_id"), r.get("source_ip"), r.get("source_port"),
+                 r.get("dest_port"), r.get("protocol"), r.get("service_id"), r.get("persona_id"),
+                 r.get("started"), r.get("ended"), r.get("status"), r.get("event_count", 0),
+                 r.get("auth_ok", 0), r.get("auth_fail", 0), r.get("cmd_count", 0),
+                 r.get("bytes_in", 0), r.get("bytes_out", 0), r.get("client_fp"),
+                 json.dumps(r.get("meta", {}), ensure_ascii=False)))
+        elif kind == "credential":
+            r = item["row"]
+            db.execute("""INSERT INTO credentials (credential_id,session_id,campaign_id,source_ip,
+                username,service_id,credential_type,capture_ts,source_event_id,password_hmac,
+                encrypted_ref,synthetic,source_lure,meta) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(credential_id) DO NOTHING""",
+                (r["credential_id"], r.get("session_id"), r.get("campaign_id"), r.get("source_ip"),
+                 r.get("username"), r.get("service_id"), r.get("credential_type"),
+                 r.get("capture_ts"), r.get("source_event_id"), r.get("password_hmac"),
+                 r.get("encrypted_ref"), r.get("synthetic", 0), r.get("source_lure"),
+                 json.dumps(r.get("meta", {}), ensure_ascii=False)))
+        elif kind == "decoy":
+            r = item["row"]
+            db.execute("INSERT INTO decoys (lure_id,persona_id,path,kind,description,created) "
+                       "VALUES (?,?,?,?,?,?) ON CONFLICT(lure_id) DO NOTHING",
+                       (r["lure_id"], r["persona_id"], r["path"], r["kind"],
+                        r["description"], r["created"]))
+        elif kind == "trigger":
+            db.execute("INSERT INTO decoy_triggers (lure_id,session_id,source_ip,ts,action,meta) VALUES (?,?,?,?,?,?)",
+                       (item["lure_id"], item["session_id"], item["source_ip"], item["ts"],
+                        item["action"], item["meta"]))
+            db.execute("UPDATE decoys SET trigger_count=trigger_count+1 WHERE lure_id=?", (item["lure_id"],))
+        elif kind == "command":
+            db.execute("INSERT INTO commands (session_id,ts,cmd,output,attack_id) VALUES (?,?,?,?,?)",
+                       (item["session_id"], item["ts"], item["cmd"], item["output"], item["attack_id"]))
+        elif kind == "finding":
+            r = item["row"]
+            db.execute("""INSERT INTO findings (finding_id,campaign_id,session_id,source_ip,rule,
+                severity,attack_id,created,evidence,detail,dedupe)
+                SELECT ?,?,?,?,?,?,?,?,?,?,?11
+                WHERE ?11 IS NULL OR NOT EXISTS (SELECT 1 FROM findings WHERE dedupe=?11)
+                ON CONFLICT(finding_id) DO NOTHING""",
+                (r["finding_id"], r.get("campaign_id"), r.get("session_id"), r.get("source_ip"),
+                 r.get("rule"), r.get("severity"), r.get("attack_id"), r.get("created", now()),
+                 json.dumps(r.get("evidence", {}), ensure_ascii=False), r.get("detail", ""),
+                 r.get("dedupe")))
+        elif kind == "upload":
+            r = item["row"]
+            db.execute("""INSERT INTO uploads (upload_id,session_id,filename,size,sha256,stored_ref,
+                created,source_ip,service_id,meta) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(upload_id) DO NOTHING""",
+                (r["upload_id"], r.get("session_id"), r.get("filename"), r.get("size"),
+                 r.get("sha256"), r.get("stored_ref"), r.get("created", now()),
+                 r.get("source_ip"), r.get("service_id"),
+                 json.dumps(r.get("meta", {}), ensure_ascii=False)))
+        elif kind == "cred_delete":
+            db.execute("DELETE FROM credentials WHERE credential_id=? AND synthetic=0",
+                       (item["credential_id"],))
+        elif kind == "ai":
+            r = item["row"]
+            db.execute("INSERT INTO ai_reports (ai_id,campaign_id,created,provider,model,content,evidence_hash) "
+                       "VALUES (?,?,?,?,?,?,?) ON CONFLICT(ai_id) DO NOTHING",
+                       (r["ai_id"], r["campaign_id"], r["created"], r["provider"],
+                        r["model"], r["content"], r["evidence_hash"]))
+        elif kind == "detection":
+            r = item["row"]
+            db.execute("""INSERT INTO protocol_detections (detection_id,ts,session_id,source_ip,
+                dest_port,service,confidence,source,provider,model,reason,event_id)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(detection_id) DO NOTHING""",
+                (r["detection_id"], r["ts"], r["session_id"], r["source_ip"],
+                 r["dest_port"], r["service"], r["confidence"], r["source"],
+                 r["provider"], r["model"], r["reason"], r["event_id"]))
+        elif kind == "llm_cache":
+            r = item["row"]
+            db.execute("""INSERT INTO llm_cache (key,response_b64,protocol_guess,confidence,
+                reasoning,next_action,provider,model,created,hits) VALUES (?,?,?,?,?,?,?,?,?,0)
+                ON CONFLICT(key) DO UPDATE SET response_b64=excluded.response_b64,
+                protocol_guess=excluded.protocol_guess, confidence=excluded.confidence,
+                reasoning=excluded.reasoning, next_action=excluded.next_action,
+                provider=excluded.provider, model=excluded.model, created=excluded.created""",
+                (r["key"], r["response_b64"], r["protocol_guess"], r["confidence"],
+                 r["reasoning"], r["next_action"], r["provider"], r["model"],
+                 r["created"]))
+        elif kind == "llm_unknown":
+            r = item["row"]
+            db.execute("""INSERT INTO llm_unknown (record_id,ts,session_id,source_ip,dest_port,
+                persona_id,protocol_guess,request_b64,response_b64,confidence,provider,model,
+                latency_ms,cached,reasoning,event_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(record_id) DO NOTHING""",
+                (r["record_id"], r["ts"], r["session_id"], r["source_ip"], r["dest_port"],
+                 r["persona_id"], r["protocol_guess"], r["request_b64"], r["response_b64"],
+                 r["confidence"], r["provider"], r["model"], r["latency_ms"],
+                 r["cached"], r["reasoning"], r["event_id"]))
+        elif kind == "auth_binding":
+            r = item["row"]
+            db.execute("""INSERT INTO auth_bindings
+                (source_ip,service,password_hmac,username,created)
+                VALUES (?,?,?,?,?) ON CONFLICT(source_ip,service) DO NOTHING""",
+                (r["source_ip"], r["service"], r["password_hmac"],
+                 r.get("username", ""), now()))
+        elif kind == "audit":
+            r = item["row"]
+            db.execute("INSERT INTO audit (ts,actor,action,detail) VALUES (?,?,?,?)",
+                       (r["ts"], r["actor"], r["action"], r["detail"]))
+        else:
+            raise ValueError("unknown writer record")
 
     def purge(self, retention_days: int | None = None):
         days = retention_days if retention_days is not None else self.retention_days
         if not days or int(days) <= 0:
             return  # 0 or negative disables all evidence deletion.
-        cutoff = now() - days * 86400
-        try:
-            self._db.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
-            self._db.execute("DELETE FROM decoy_triggers WHERE ts < ?", (cutoff,))
-            self._db.execute("DELETE FROM llm_cache WHERE created < ?", (cutoff,))
-            self._db.execute("DELETE FROM protocol_detections WHERE ts < ?", (cutoff,))
-            self._db.execute("DELETE FROM audit WHERE ts < ?", (cutoff,))
-            self._db.commit()
-        except Exception:
-            pass
+        cutoff = now() - int(days) * 86400
+        # The analyzer runs on another thread. Its commit must never include
+        # partially applied writer work. Retry contention on the next sweep.
+        uri = self.db_path.absolute().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as db, db:
+            db.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
+            db.execute("DELETE FROM decoy_triggers WHERE ts < ?", (cutoff,))
+            db.execute("DELETE FROM llm_cache WHERE created < ?", (cutoff,))
+            db.execute("DELETE FROM protocol_detections WHERE ts < ?", (cutoff,))
+            db.execute("DELETE FROM audit WHERE ts < ?", (cutoff,))

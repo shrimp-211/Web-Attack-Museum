@@ -13,6 +13,12 @@ async def ssh_proxy_handler(ctx: Ctx):
     prefix = ctx.prefix
     ctx.prefix = b""
     try:
+        # Do not send data to an unrelated process if our listener is disabled
+        # or failed to bind (including isolated --test-port runs).
+        server = getattr(ctx.core, "ssh_server", None)
+        if not server or not any(listener.bound_port == UPSTREAM_PORT and listener.is_alive()
+                                 and not listener.stop_event.is_set() for listener in server.listeners):
+            raise ConnectionRefusedError
         r, w = await asyncio.wait_for(
             asyncio.open_connection(UPSTREAM_HOST, UPSTREAM_PORT), 5)
     except Exception:

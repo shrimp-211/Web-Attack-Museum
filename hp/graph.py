@@ -5,10 +5,11 @@ import json
 from collections import Counter, defaultdict
 
 
-def _dumps(v):
+def _event_data(v):
     try:
-        return json.loads(v or "{}")
-    except Exception:
+        data = json.loads(v or "{}")
+        return data if isinstance(data, dict) else {}
+    except (ValueError, TypeError, RecursionError):
         return {}
 
 
@@ -69,7 +70,7 @@ def campaign_graph(reader, campaign_id: str) -> dict:
         edge(svc, host, "runs_on", s["started"])
 
     for e in events:
-        data = _dumps(e["data"])
+        data = _event_data(e["data"])
         sid = f"session:{e['session_id']}" if e["session_id"] else None
         if e["event_type"] == "AUTH":
             cid = data.get("credential_id")
@@ -82,10 +83,11 @@ def campaign_graph(reader, campaign_id: str) -> dict:
                 edge(cn, f"service:{e['service_id']}", "authenticates_to", e["ts"])
         elif e["event_type"] == "FILE":
             path = data.get("path")
-            if path:
+            if isinstance(path, str) and path:
                 fn = f"file:{path}"
                 node(fn, "file", path)
-                edge(sid, fn, data.get("action", "access"), e["ts"])
+                action = data.get("action")
+                edge(sid, fn, action if isinstance(action, str) else "access", e["ts"])
                 if data.get("lure_id"):
                     ln = f"decoy:{data['lure_id']}"
                     node(ln, "decoy", data["lure_id"], path=path)
@@ -99,7 +101,7 @@ def campaign_graph(reader, campaign_id: str) -> dict:
                 edge(sid, ln, "triggers", e["ts"])
         elif e["event_type"] == "EXEC":
             cmd = data.get("cmd", "")
-            if cmd:
+            if isinstance(cmd, str) and cmd:
                 cn = f"cmd:{e['event_id']}"
                 node(cn, "command", cmd[:120], attack=data.get("attack_id"))
                 edge(sid, cn, "executes", e["ts"])
@@ -117,7 +119,7 @@ def campaign_graph(reader, campaign_id: str) -> dict:
 
     for c in commands:
         cn = f"cmd:{c['session_id']}:{c['id']}"
-        node(cn, "command", c["cmd"][:120], attack=c.get("attack_id"))
+        node(cn, "command", (c["cmd"] or "")[:120], attack=c.get("attack_id"))
         edge(f"session:{c['session_id']}", cn, "executes", c["ts"])
         if c.get("attack_id"):
             an = f"attack:{c['attack_id']}"
@@ -155,8 +157,8 @@ def campaign_graph(reader, campaign_id: str) -> dict:
         "credentials": len([c for c in creds if not c.get("synthetic")]),
         "decoy_triggers": len(triggers),
         "findings": len(findings),
-        "sources": sorted({s["source_ip"] for s in sessions}),
-        "services": sorted({s["service_id"] for s in sessions}),
+        "sources": sorted({s["source_ip"] for s in sessions if s["source_ip"]}),
+        "services": sorted({s["service_id"] for s in sessions if s["service_id"]}),
         "attacks": sorted({f.get("attack_id") for f in findings if f.get("attack_id")}),
     }
     return {"campaign_id": campaign_id, "nodes": list(nodes.values()),
@@ -171,7 +173,7 @@ def process_tree(reader, session_id: str) -> dict:
     pid_map = {}
     for i, c in enumerate(cmds):
         pid = 1001 + i
-        cmd = c["cmd"]
+        cmd = c["cmd"] or ""
         ppid = 1000
         if cmd.startswith(("sudo ", "bash -c", "sh -c", "xargs ")) and i > 0:
             ppid = 1000 + i  # previous command is treated as parent
@@ -198,17 +200,18 @@ def behavior_diff(reader, campaign_id: str) -> dict:
         ev = reader.q(f"SELECT event_type, service_id, data FROM events WHERE session_id IN ({ph})", tuple(ids))
         cmds = reader.q(f"SELECT cmd, attack_id FROM commands WHERE session_id IN ({ph})", tuple(ids))
         creds = reader.q(f"SELECT username, service_id FROM credentials WHERE session_id IN ({ph})", tuple(ids))
-        services = {s["service_id"] for s in ss} | {e["service_id"] for e in ev}
-        ports = {s["dest_port"] for s in ss}
-        types = {e["event_type"] for e in ev}
+        services = {s["service_id"] for s in ss if s["service_id"]}
+        services.update(e["service_id"] for e in ev if e["service_id"])
+        ports = {s["dest_port"] for s in ss if isinstance(s["dest_port"], int)}
+        types = {e["event_type"] for e in ev if e["event_type"]}
         files, attacks = set(), set()
         for e in ev:
-            d = _dumps(e["data"])
-            if d.get("path"):
+            d = _event_data(e["data"])
+            if isinstance(d.get("path"), str) and d["path"]:
                 files.add(d["path"])
-            if d.get("attack_id"):
+            if isinstance(d.get("attack_id"), str) and d["attack_id"]:
                 attacks.add(d["attack_id"])
-        command_set = {c["cmd"] for c in cmds}
+        command_set = {c["cmd"] for c in cmds if c["cmd"]}
         attacks |= {c["attack_id"] for c in cmds if c.get("attack_id")}
         cred_set = {f"{c['username']}@{c['service_id']}" for c in creds}
         return {"services": services, "ports": ports, "event_types": types,
@@ -254,7 +257,7 @@ def cross_instance_candidates(reader, limit: int = 100) -> list[dict]:
     for fp, items in by_fp.items():
         if len(items) >= 2:
             out.append({"client_fp": fp, "campaigns": items,
-                        "sources": sorted({i["source_ip"] for i in items}),
+                        "sources": sorted({i["source_ip"] for i in items if i["source_ip"]}),
                         "confidence": 0.4 if len(items) < 4 else 0.6})
     out.sort(key=lambda x: -len(x["campaigns"]))
     return out[:limit]

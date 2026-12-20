@@ -6,11 +6,13 @@ import asyncio
 import logging
 import signal
 import sys
-import time
+import tempfile
+from contextlib import ExitStack
+from pathlib import Path
 
+from .config import Paths, Settings
 from .core import Core
 from .dispatcher import Dispatcher
-from .ssh import SSHServer
 
 
 def setup_logging(paths):
@@ -29,47 +31,78 @@ def setup_logging(paths):
         pass
 
 
-async def run(core):
+async def run(core, test_port=None):
     dispatcher = Dispatcher(core)
     core.dispatcher = dispatcher
-    await dispatcher.start()
-    core.background()
-    ssh = SSHServer(core)
-    ssh.start()
-    core.ssh_server = ssh
     stop_event = asyncio.Event()
-
-    def _stop(*_):
-        stop_event.set()
-
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    signals = []
+    log = logging.getLogger("hp")
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+                signals.append(sig)
+            except NotImplementedError:
+                pass
+        if test_port is not None:
+            port = await dispatcher.start_test_listener(test_port)
+            log.info("test listener on 127.0.0.1:%d (simulated port %d)", port, test_port)
+        else:
+            from .ssh import SSHServer
+            await dispatcher.start()
+            core.background()
+            core.ssh_server = SSHServer(core)
+            core.ssh_server.start()
+            log.info("honeypot core started")
+        await stop_event.wait()
+    finally:
+        log.info("shutting down")
         try:
-            loop.add_signal_handler(sig, _stop)
-        except NotImplementedError:
-            pass
-    logging.getLogger("hp").info("honeypot core started (pid=%d)", __import__("os").getpid())
-    await stop_event.wait()
-    logging.getLogger("hp").info("shutting down")
-    ssh.stop()
-    core.shutdown()
+            await dispatcher.aclose()
+        finally:
+            for sig in signals:
+                loop.remove_signal_handler(sig)
+            core.shutdown()
+
+
+def _test_settings(directory):
+    # Keep test state away from the installed configuration and evidence.
+    paths = Paths(home=directory, data=str(Path(directory) / "data"))
+    paths.pcap = paths.data / "pcap"
+    paths.ensure()
+    settings = Settings(paths)
+    settings.raw.update(public_ip="127.0.0.1", ftp_pasv_ports=[0, 0])
+    settings.raw["dynamic_backends"]["enabled"] = False
+    settings.raw["llm_unknown"]["enabled"] = False
+    return settings
 
 
 def main():
     ap = argparse.ArgumentParser(prog="hp", description="Full-Port Hybrid Honeypot")
-    ap.add_argument("--test-port", type=int, help="run a single test listener mapped to this simulated port")
+    ap.add_argument("--test-port", type=int, help="map one simulated TCP port to a temporary loopback listener")
     ap.add_argument("--version", action="store_true")
     args = ap.parse_args()
     if args.version:
         from . import __version__
         print(__version__)
         return
-    core = Core()
-    setup_logging(core.paths)
-    try:
-        asyncio.run(run(core))
-    except KeyboardInterrupt:
-        pass
+    if args.test_port is not None and not 1 <= args.test_port <= 65535:
+        ap.error("--test-port must be between 1 and 65535")
+    with ExitStack() as stack:
+        settings = None
+        if args.test_port is not None:
+            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="hp-test-"))
+            settings = _test_settings(directory)
+        core = Core(settings)
+        setup_logging(core.paths)
+        try:
+            asyncio.run(run(core, args.test_port))
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if settings is not None:
+                logging.shutdown()
 
 
 if __name__ == "__main__":

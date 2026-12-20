@@ -4,14 +4,40 @@ const fmt = ts => ts ? new Date(ts*1000).toLocaleString() : '-';
 let currentTab = 'overview';
 
 async function api(path, opts){
-  const r = await fetch(path, Object.assign({headers:{'Content-Type':'application/json'}}, opts||{}));
+  const options = {headers:{'Content-Type':'application/json'}, ...opts};
+  if((options.method || 'GET')==='GET' && globalThis.AbortSignal?.timeout){
+    const timeout=AbortSignal.timeout(15000);
+    if(!options.signal) options.signal=timeout;
+    else if(AbortSignal.any) options.signal=AbortSignal.any([options.signal,timeout]);
+  }
+  const r = await fetch(path, options);
   if(r.status === 401){ location.href='/'; throw new Error('unauthorized'); }
   if(!r.ok) throw new Error('HTTP '+r.status);
   return await r.json();
 }
 function kv(o){ return Object.entries(o).map(([k,v])=>`<span class="tag">${esc(k)}: ${esc(typeof v==='object'?JSON.stringify(v):v)}</span>`).join(' '); }
 
+const tabLoaders = {
+  overview:loadOverview, sessions:loadSessions, minecraft:loadMinecraft,
+  events:loadEvents, creds:loadCreds, decoys:loadDecoys, analysis:loadAnalysis,
+  graph:loadGraph, samples:loadSamples, personas:loadPersonas, simulators:loadSimulators,
+  ports:()=>Promise.all([loadPorts(),loadSoftware()]), real:loadReal, monitor:loadMonitor,
+  ai:loadAI, integrity:loadIntegrity, settings:loadSettings,
+  evidence:()=>Promise.all([loadReports(),loadStatus()])
+};
+let tabVersion=0, actionVersion=0;
+async function withFeedback(action){
+  const view=++actionVersion, error=$('#console-error');
+  error.hidden=true;
+  try {
+    await action();
+  } catch {
+    if(view===actionVersion) error.hidden=false;
+  }
+}
 function setTab(t){
+  ++tabVersion;
+  closeModal();
   if(currentTab==='real'&&t!=='real') cancelReal();
   if(currentTab==='creds') maskCredential();
   if(currentTab==='events') cancelEvents();
@@ -20,29 +46,13 @@ function setTab(t){
     b.classList.toggle('active', b.dataset.tab===t);
     if(b.dataset.tab===t) b.setAttribute('aria-current','page'); else b.removeAttribute('aria-current');
   });
-  ['overview','sessions','minecraft','events','creds','decoys','analysis','graph','samples',
-   'personas','simulators','ports','real','monitor','ai','integrity','settings','evidence'].forEach(x=>{
-    const el=$('#tab-'+x); if(el) el.style.display = x===t ? '' : 'none';
-  });
-  if(t==='overview') loadOverview();
-  if(t==='sessions') loadSessions();
-  if(t==='minecraft') loadMinecraft();
-  if(t==='events') loadEvents();
-  if(t==='creds') loadCreds();
-  if(t==='decoys') loadDecoys();
-  if(t==='analysis') loadAnalysis();
-  if(t==='graph') loadGraph();
-  if(t==='samples') loadSamples();
-  if(t==='personas') loadPersonas();
-  if(t==='simulators') loadSimulators();
-  if(t==='ports') { loadPorts(); loadSoftware(); }
-  if(t==='real') loadReal();
-  if(t==='monitor') loadMonitor();
-  if(t==='ai') loadAI();
-  if(t==='integrity') loadIntegrity();
-  if(t==='settings') loadSettings();
-  if(t==='evidence') { loadReports(); loadStatus(); }
+  for(const name of Object.keys(tabLoaders)){
+    $('#tab-'+name).style.display = name===t ? '' : 'none';
+  }
+  return withFeedback(tabLoaders[t]);
 }
+// Reload the view only. A failed write may already have reached the server.
+$('#retry-tab').onclick=()=>setTab(currentTab);
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>setTab(b.dataset.tab));
 
 let overviewLoading = false;
@@ -51,7 +61,7 @@ async function loadOverview(){
   overviewLoading = true;
   const error = $('#overview-error');
   try {
-    const d = await api('/api/overview', {signal: AbortSignal.timeout(15000)});
+    const d = await api('/api/overview');
     renderOverview(d);
     error.hidden = true;
   } catch {
@@ -185,16 +195,23 @@ $('#mc-feed').onclick=e=>{
   mcForm.scrollIntoView({block:'nearest'});
 };
 
+let sessionsView=0;
 async function loadSessions(){
+  const view=++sessionsView;
   const ip = $('#sess-ip').value.trim();
   const d = await api('/api/sessions?limit=300&ip='+encodeURIComponent(ip));
+  if(view!==sessionsView || currentTab!=='sessions') return;
+  if(!d.sessions.length){
+    $('#sessions').innerHTML='<div class="empty">无会话</div>';
+    return;
+  }
   $('#sessions').innerHTML = `<table><tr><th>开始</th><th>来源</th><th>端口</th><th>服务</th><th>Persona</th>
     <th>状态</th><th>事件</th><th>认证✓/✗</th><th>命令</th><th>Session</th></tr>` +
     d.sessions.map(s=>`<tr class="click" data-key="${esc(s.session_id)}">
       <td class="mono">${fmt(s.started)}</td><td class="mono">${esc(s.source_ip)}</td><td>${esc(s.dest_port)}</td>
       <td>${esc(s.service_id)}</td><td>${esc(s.persona_id)}</td><td><span class="tag ${s.status==='active'?'green':''}">${esc(s.status)}</span></td>
       <td>${esc(s.event_count)}</td><td>${esc(s.auth_ok)}/${esc(s.auth_fail)}</td><td>${esc(s.cmd_count)}</td>
-      <td class="mono small">${esc(s.session_id)}</td></tr>`).join('') + '</table>' || '<div class="empty">无会话</div>';
+      <td class="mono small">${esc(s.session_id)}</td></tr>`).join('') + '</table>';
 }
 
 function objOf(v){
@@ -228,7 +245,16 @@ function eventDetail(e){
 let sessionView=0;
 async function openSession(id,after=0){
   const view=++sessionView;
-  const d=await api('/api/session?id='+encodeURIComponent(id)+'&after='+encodeURIComponent(after));
+  let d;
+  try {
+    d=await api('/api/session?id='+encodeURIComponent(id)+'&after='+encodeURIComponent(after));
+  } catch {
+    if(view===sessionView){
+      $('#modalbody').textContent='暂时无法加载会话，请关闭后重试。';
+      $('#modal').classList.add('open');
+    }
+    return;
+  }
   if(view!==sessionView) return;
   const s=d.session;
   if(!s){ $('#modalbody').textContent='未找到会话'; $('#modal').classList.add('open'); return; }
@@ -402,7 +428,7 @@ async function rotateDecoys(){
   try {
     const d=await api('/api/decoys/rotate',{method:'POST',body:'{}'});
     alert('已轮换 '+d.count+' 个诱饵');
-    loadDecoys();
+    return loadDecoys();
   } catch(e){ alert('轮换失败: '+e.message); }
 }
 
@@ -432,7 +458,11 @@ async function loadAnalysis(){
       : '<div class="empty">暂无跨 Campaign 指纹重合</div>';
   } catch(e) { $('#crossinstance').textContent = e.message; }
 }
-async function runAnalyze(){ await api('/api/analyze', {method:'POST', body:'{}'}); setTimeout(loadAnalysis, 800); }
+async function runAnalyze(){
+  const view=tabVersion;
+  await api('/api/analyze', {method:'POST', body:'{}'});
+  setTimeout(()=>{ if(view===tabVersion) withFeedback(loadAnalysis); }, 800);
+}
 
 async function loadReports(){
   const d = await api('/api/reports');
@@ -446,7 +476,7 @@ async function makeReport(){
   try {
     const d = await api('/api/report', {method:'POST', body: JSON.stringify({campaign})});
     alert('已生成 '+d.name);
-    loadReports();
+    return loadReports();
   } catch(e) {
     alert(e.message==='HTTP 413'?'报告过大，请选择单个活动组后重试。':'暂时无法生成报告，请检查系统状态。');
   }
@@ -928,7 +958,7 @@ async function saveLLMConfig(){
     const d=await api('/api/llm/config',{method:'POST',body:JSON.stringify(body)});
     $('#llm-key').value='';
     $('#llm-config-status').innerHTML=`已保存 · provider=<b>${esc(d.provider)}</b> · configured=<b>${d.configured}</b> · model=<b>${esc(d.model)}</b>`;
-    loadAI();
+    return loadAI();
   } catch(e) {
     $('#llm-config-status').innerHTML=`<span style="color:var(--red)">保存失败：${esc(e.message)}</span>`;
   }
@@ -936,35 +966,35 @@ async function saveLLMConfig(){
 
 
 // Bind only known controls. Values from event records never become code.
-$('#logout').onclick = async () => {
+$('#logout').onclick = () => withFeedback(async () => {
   maskCredential();
   await api('/api/logout', {method:'POST', body:'{}'});
   location.replace('/');
-};
+});
 $('#dyn-form').onsubmit = saveBackendPolicy;
 $('#modal').onclick = event => { if(event.target === event.currentTarget) closeModal(); };
-$('#load-sessions').onclick = loadSessions;
-$('#rotate-decoys').onclick = rotateDecoys;
-$('#run-analyze').onclick = runAnalyze;
-$('#load-graph').onclick = loadGraph;
-$('#load-samples').onclick = loadSamples;
-$('#load-ports').onclick = loadPorts;
-$('#load-software').onclick = loadSoftware;
-$('#load-undeployed').onclick = loadUndeployed;
-$('#gen-ai').onclick = genAI;
-$('#load-ai').onclick = loadAI;
-$('#load-backend-policy').onclick = loadBackendPolicy;
-$('#fetch-llm-models').onclick = fetchLLMModels;
-$('#save-llm-config').onclick = saveLLMConfig;
-$('#save-auth-policy').onclick = saveAuthPolicy;
-$('#make-report').onclick = makeReport;
-$('#load-reports').onclick = loadReports;
+$('#load-sessions').onclick = () => withFeedback(loadSessions);
+$('#rotate-decoys').onclick = () => withFeedback(rotateDecoys);
+$('#run-analyze').onclick = () => withFeedback(runAnalyze);
+$('#load-graph').onclick = () => withFeedback(loadGraph);
+$('#load-samples').onclick = () => withFeedback(loadSamples);
+$('#load-ports').onclick = () => withFeedback(loadPorts);
+$('#load-software').onclick = () => withFeedback(loadSoftware);
+$('#load-undeployed').onclick = () => withFeedback(loadUndeployed);
+$('#gen-ai').onclick = () => withFeedback(genAI);
+$('#load-ai').onclick = () => withFeedback(loadAI);
+$('#load-backend-policy').onclick = () => withFeedback(loadBackendPolicy);
+$('#fetch-llm-models').onclick = () => withFeedback(fetchLLMModels);
+$('#save-llm-config').onclick = () => withFeedback(saveLLMConfig);
+$('#save-auth-policy').onclick = () => withFeedback(saveAuthPolicy);
+$('#make-report').onclick = () => withFeedback(makeReport);
+$('#load-reports').onclick = () => withFeedback(loadReports);
 $('#close-modal').onclick = closeModal;
 
 function bindRow(container, selector, action){
   $(container).onclick = event => {
     const row = event.target.closest(selector);
-    if(row) action(row.dataset.key);
+    if(row) withFeedback(()=>action(row.dataset.key));
   };
 }
 bindRow('#sessions', 'tr[data-key]', openSession);

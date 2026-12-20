@@ -17,7 +17,7 @@ REASONS = {
     "queue_full": ("队列容量不足", "条记录"),
     "storage_low": ("存储空间不足", "条记录"),
     "writer_paused": ("写入暂停", "条记录"),
-    "writer_failure": ("写入批次失败", "条记录"),
+    "writer_failure": ("记录写入失败", "条记录"),
     "log_line": ("采集日志行超长", "行"),
     "admission": ("系统繁忙，暂停接入", "次"),
     "global_limit": ("并发连接已满", "次"),

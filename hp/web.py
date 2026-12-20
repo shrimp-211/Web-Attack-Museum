@@ -146,14 +146,17 @@ class WebConsole:
             self.thread = threading.Thread(target=self.httpd.serve_forever, name="hp-web", daemon=True)
             self.thread.start()
             log.info("web console on http://%s:%d", self.host, self.port)
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             log.warning("web console failed: %s", exc)
+            if self.httpd:
+                self.httpd.server_close()
             self.httpd = None
 
     def stop(self):
         if self.httpd:
             self.httpd.shutdown()
             self.httpd.server_close()
+            self.httpd = None
 
 
 def make_handler(core, token):
@@ -353,7 +356,7 @@ def make_handler(core, token):
             except ReadBudgetExceeded:
                 note(core, "console_busy", "tcp", self.server.server_port)
                 self._json(413, {"ok": False, "error": "结果过大，请缩小查询范围"})
-            except sqlite3.OperationalError:
+            except sqlite3.DatabaseError:
                 self._json(503, {"ok": False, "error": "query unavailable"})
             except (ConnectionError, TimeoutError):
                 return
@@ -767,6 +770,8 @@ def make_handler(core, token):
                         meta = json.loads(r.get("meta") or "{}")
                     except Exception:
                         meta = {}
+                    if not isinstance(meta, dict):
+                        meta = {}
                     r["analysis"] = meta.get("analysis") or {}
                     r["meta"] = meta
                 self._json(200, {"uploads": rows})
@@ -847,12 +852,16 @@ def make_handler(core, token):
                                  "service": payload.get("service", "")})
             elif path == "/api/report":
                 from .report import build_report
-                campaign = (body.get("campaign") or "").strip() or None
+                campaign = body.get("campaign")
+                if campaign is not None and not isinstance(campaign, str):
+                    raise RequestError(400)
+                campaign = (campaign or "").strip() or None
                 f = build_report(core, campaign=campaign)
                 self._json(200, {"ok": True, "name": f.name, "size": f.stat().st_size})
             elif path == "/api/analyze":
-                if core.analyzer:
-                    core.analyzer.run_once()
+                if getattr(core, "analyzer", None) is None:
+                    return self._json(503, {"ok": False, "error": "analyzer unavailable"})
+                core.analyzer.run_once()
                 self._json(200, {"ok": True})
             elif path == "/api/decoys/rotate":
                 pid = str(body.get("persona_id", "")).strip()

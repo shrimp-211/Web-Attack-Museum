@@ -1,4 +1,4 @@
-"""Self-test suite. Run on the server: /opt/honeypot/venv/bin/python -m tests.selftest"""
+"""Run the integration suite with temporary state and loopback listeners only."""
 from __future__ import annotations
 
 import asyncio
@@ -332,7 +332,7 @@ async def test_mysql(disp):
 def test_ssh(core):
     import paramiko
     from hp.ssh import SSHListener
-    l = SSHListener(core, 0)
+    l = SSHListener(core, 0, host="127.0.0.1")
     l.start()
     for _ in range(50):
         if l.bound_port:
@@ -395,6 +395,7 @@ def test_ssh(core):
         check("ssh flow", False, traceback.format_exc()[-700:].replace("\n", " | "))
     finally:
         l.stop()
+        l.join(timeout=2)
 
 
 def test_dns(core):
@@ -632,12 +633,13 @@ def verify_chain(data_dir: Path):
         for line in f.read_text(encoding="utf-8").splitlines():
             try:
                 obj = json.loads(line)
-            except Exception:
-                continue
+            except ValueError:
+                ok = False
+                break
             evt = obj["event"]
             body = {k: v for k, v in evt.items() if k != "evidence_hash"}
             digest = hashlib.sha256(prev.encode() + canonical(body)).hexdigest()
-            if digest != obj["hash"] or digest != evt.get("evidence_hash"):
+            if obj["prev_hash"] != prev or digest != obj["hash"] or digest != evt.get("evidence_hash"):
                 ok = False
                 break
             prev = digest
@@ -658,7 +660,7 @@ async def main():
         "net_interface": "lo",
         "public_ip": "127.0.0.1",
         "ssh_direct_ports": [],
-        "ftp_pasv_ports": [50100, 50120],
+        "ftp_pasv_ports": [0, 0],
         "persona_pin": "P-HOMELAB",
         "limits": {"global_sessions": 100, "per_ip_sessions": 100, "idle_timeout": 60,
                    "handshake_timeout": 5, "max_line": 8192, "max_http_body": 1048576,
@@ -673,18 +675,21 @@ async def main():
     (home / "config" / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
     os.environ["HP_HOME"] = str(home)
     os.environ["HP_DATA"] = str(data)
+    os.environ["HP_PCAP_DIR"] = str(tmp / "pcap")
     for _k in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL",
                "HP_LLM_API_KEY", "HP_LLM_MODEL"):
         os.environ.pop(_k, None)
 
     from hp.core import Core
     from hp.dispatcher import Dispatcher
-    from hp.analyzer import map_attack
+    from hp.analyzer import Analyzer, map_attack
 
     core = Core()
+    # start_test_listener creates its own ephemeral socket for each test.
+    # Do not start the production dispatcher, collectors, Docker or packet capture.
     disp = Dispatcher(core)
-    await disp.start()
-    core.background()
+    core.dispatcher = disp
+    core.analyzer = Analyzer(core)
     try:
         await test_http(disp, core)
         await test_ftp(disp)
@@ -713,11 +718,13 @@ async def main():
         verify_chain(data)
         core.analyzer.run_once()
         await wait_bus(core, 1.0)
-        check("analyzer findings", core.reader.one("SELECT COUNT(*) n FROM findings")["n"] >= 0)
+        check("analyzer findings", core.reader.one("SELECT COUNT(*) n FROM findings")["n"] > 0)
     finally:
-        core.shutdown()
-        await asyncio.sleep(0.5)
-        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            await disp.aclose()
+        finally:
+            core.shutdown()
+            shutil.rmtree(tmp, ignore_errors=True)
     failed = [r for r in RESULTS if not r[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed")
     if failed:

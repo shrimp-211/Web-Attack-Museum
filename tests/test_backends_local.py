@@ -89,6 +89,17 @@ class BackendTests(unittest.TestCase):
         self.assertIsNone(mgr.ensure("nats"))
         self.assertEqual(mgr._docker.call_count, calls)
 
+    def test_container_inspection_rejects_ambiguous_metadata(self):
+        for output in ('[]', '[{"Internal":true}]', '[{"Config":{},"NetworkSettings":{},"State":{}}]',
+                       '[{"Config":{},"NetworkSettings":{"Networks":1},"State":{"Running":true}}]'):
+            with self.subTest(output=output):
+                mgr = self.manager(profiles={"nats": {"enabled": True}})
+                mgr._docker = Mock(return_value=SimpleNamespace(returncode=0, stdout=output))
+                self.assertIsNone(mgr.ensure("nats"))
+                mgr._docker.assert_called_once_with(["container", "inspect", "hp-dyn-nats"], timeout=10)
+                self.assertFalse(mgr.starting)
+                self.assertIn("nats", mgr.retry_at)
+
     def test_limits_and_eviction(self):
         mgr = self.manager(max_running=1, max_connections_per_service=1)
         self.assertTrue(mgr._reserve("redis"))
