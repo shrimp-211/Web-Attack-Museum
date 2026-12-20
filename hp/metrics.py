@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import selectors
 import shutil
 import socket
 import sqlite3
@@ -86,6 +87,8 @@ class MetricsServer(threading.Thread):
         def overloaded():
             note(self.core, "metrics_busy", "tcp", self.port)
         try:
+            if self.stop_event.is_set():
+                return
             host = self.core.settings.get("metrics_host", "127.0.0.1")
             self.httpd = BoundedHTTPServer((host, self.port), handler, workers=4, on_busy=overloaded)
             # The packaged Prometheus uses Docker's host-gateway alias.
@@ -93,20 +96,31 @@ class MetricsServer(threading.Thread):
             if host == "127.0.0.1" and gateway and gateway not in ("0.0.0.0", host):
                 try:
                     self.bridge = BoundedHTTPServer((gateway, self.port), handler, workers=4, on_busy=overloaded)
-                    threading.Thread(target=self.bridge.serve_forever, daemon=True).start()
                 except OSError as exc:
                     log.warning("metrics bridge disabled: %s", exc)
-            self._docker_thread.start()
-            self.httpd.serve_forever(poll_interval=1.0)
+            # One owner for both listeners. BaseServer.shutdown() can deadlock
+            # if startup fails or stop() races with entry into serve_forever().
+            with selectors.DefaultSelector() as selector:
+                for server in (self.httpd, self.bridge):
+                    if server:
+                        server.timeout = 0
+                        selector.register(server, selectors.EVENT_READ)
+                self._docker_thread.start()
+                while not self.stop_event.is_set():
+                    for key, _ in selector.select(timeout=0.25):
+                        key.fileobj.handle_request()
         except Exception as exc:
             log.warning("metrics server failed: %s", exc)
+        finally:
+            self.stop_event.set()
+            for server in (self.httpd, self.bridge):
+                if server:
+                    server.server_close()
 
     def stop(self):
         self.stop_event.set()
-        for server in (self.httpd, self.bridge):
-            if server:
-                server.shutdown()
-                server.server_close()
+        if self.is_alive() and threading.current_thread() is not self:
+            self.join(timeout=2)
 
     def _docker_loop(self):
         while not self.stop_event.is_set():
@@ -141,11 +155,23 @@ class MetricsServer(threading.Thread):
                     self.send_response(404)
                     self.end_headers()
                     return
-                with server._render_lock:
+                if not server._render_lock.acquire(timeout=2):
+                    self.send_error(503, "Metrics busy")
+                    return
+                try:
                     if time.monotonic() >= server._refresh_after:
-                        server._snapshot = server.render().encode()
-                        server._refresh_after = time.monotonic()+5
+                        try:
+                            server._snapshot = server.render().encode()
+                        except Exception:
+                            log.exception("metrics rendering failed")
+                            server._snapshot = b""
+                        server._refresh_after = time.monotonic() + 5
                     body = server._snapshot
+                finally:
+                    server._render_lock.release()
+                if not body:
+                    self.send_error(503, "Metrics unavailable")
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; version=0.0.4")
                 self.send_header("Content-Length", str(len(body)))

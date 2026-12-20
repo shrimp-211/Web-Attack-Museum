@@ -74,7 +74,7 @@ class Analyzer:
         self.core = core
         self.reader = core.reader
         self.bus = core.bus
-        self.interval = int(core.settings.get("maintenance_interval", 30))
+        self.interval = max(1, int(core.settings.get("maintenance_interval", 30)))
         self._stop = threading.Event()
         self._thread = None
         self.last_run = 0
@@ -86,12 +86,15 @@ class Analyzer:
 
     def stop(self):
         self._stop.set()
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout=2)
 
     def _loop(self):
         while not self._stop.wait(self.interval):
             try:
                 self.run_once()
-                self.bus.purge()
+                if not self._stop.is_set():
+                    self.bus.purge()
             except Exception as exc:
                 log.warning("analyzer error: %s", exc)
 
@@ -145,7 +148,7 @@ class Analyzer:
             """SELECT source_ip, campaign_id, service_id,
                       SUM(json_extract(data,'$.count')) n
                FROM events WHERE event_type='PROBE' AND ts > ?
-                 AND json_extract(data,'$.detail') = 'rate_limited'
+                 AND CASE WHEN json_valid(data) THEN json_extract(data,'$.detail') END = 'rate_limited'
                GROUP BY source_ip, campaign_id, service_id
                HAVING n >= 100 ORDER BY n DESC LIMIT 30""", (t - 1800,))
         for r in rows:
@@ -158,7 +161,7 @@ class Analyzer:
         rows = self.reader.q(
             """SELECT source_ip, campaign_id, service_id, COUNT(*) fails
                FROM events WHERE event_type='AUTH' AND ts > ?
-                 AND json_extract(data,'$.success') = 0
+                 AND CASE WHEN json_valid(data) THEN json_extract(data,'$.success') END = 0
                GROUP BY source_ip, campaign_id, service_id
                HAVING fails >= 5 ORDER BY fails DESC LIMIT 50""", (t - 900,))
         for r in rows:
@@ -174,7 +177,7 @@ class Analyzer:
         rows = self.reader.q(
             """SELECT source_ip, campaign_id, json_extract(data,'$.kind') kind,
                       COUNT(*) n, MAX(ts) last
-               FROM events WHERE event_type='DECEPTION' AND ts > ?
+               FROM events WHERE event_type='DECEPTION' AND ts > ? AND json_valid(data)
                GROUP BY source_ip, campaign_id, kind""", (t - 900,))
         for r in rows:
             if r["kind"] == "credential_reuse":
@@ -200,8 +203,12 @@ class Analyzer:
                 analysis = (json.loads(r["meta"] or "{}") or {}).get("analysis") or {}
             except Exception:
                 continue
+            if not isinstance(analysis, dict):
+                continue
             if analysis.get("kind") == "wordlist":
-                wl = analysis.get("wordlist") or {}
+                wl = analysis.get("wordlist")
+                if not isinstance(wl, dict):
+                    wl = {}
                 self._finding(rule="password_dictionary_upload", severity="high",
                               attack="T1110.001", source_ip=r["source_ip"] or "",
                               campaign=r["campaign_id"] or "",
@@ -213,12 +220,15 @@ class Analyzer:
                                         "formats": wl.get("formats")},
                               dedupe_window=3600)
             if analysis.get("risk_level") in ("high", "critical"):
+                hashes = analysis.get("hashes")
+                if not isinstance(hashes, dict):
+                    hashes = {}
                 self._finding(rule="malicious_sample_upload", severity="high",
                               attack="T1105", source_ip=r["source_ip"] or "",
                               campaign=r["campaign_id"] or "",
                               detail=f"上传可疑样本 {r['filename']}：{analysis.get('magic')}，"
                                      f"风险 {analysis.get('risk_level')}",
-                              evidence={"upload_id": r["upload_id"], "sha256": analysis.get("hashes", {}).get("sha256"),
+                              evidence={"upload_id": r["upload_id"], "sha256": hashes.get("sha256"),
                                         "magic": analysis.get("magic"), "indicators": analysis.get("indicators"),
                                         "entropy": analysis.get("entropy")},
                               dedupe_window=3600)

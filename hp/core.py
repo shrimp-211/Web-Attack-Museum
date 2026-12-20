@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from .bus import EventBus, Reader
-from .config import Paths, load_settings
+from .config import Paths, Settings, load_settings
 from .creds import CredStore
 from .persona import Persona, PersonaSet, build_personas
 from .session import Session, SessionManager
@@ -18,8 +18,8 @@ log = logging.getLogger("hp.core")
 
 
 class Core:
-    def __init__(self):
-        self.settings = load_settings()
+    def __init__(self, settings: Settings | None = None):
+        self.settings = settings if settings is not None else load_settings()
         self.paths: Paths = self.settings.paths
         self.paths.ensure()
         cfg = self.paths.config / "personas.json"
@@ -32,6 +32,13 @@ class Core:
         self.bus = EventBus(self.paths.db, self.paths.events,
                             int(self.settings.get("retention_days", 30)), limits=self.settings.limits)
         self.bus.start()
+        try:
+            self._initialize()
+        except Exception:
+            self.bus.stop()
+            raise
+
+    def _initialize(self):
         self.creds = CredStore(self.paths, self.bus, self.personas)
         self.creds.register_personas()
         self.reader = Reader(self.paths.db)
@@ -129,27 +136,29 @@ class Core:
                 log.warning("sweep error: %s", exc)
 
     def shutdown(self):
+        if self._stop.is_set():
+            return
         self._stop.set()
+
+        def stop(name, action):
+            try:
+                action()
+            except Exception:
+                log.exception("failed to stop %s", name)
+
+        # A failed optional component must not prevent draining the journal.
         try:
-            self.sessions.close_all()
-        except Exception:
-            pass
-        if self.dispatcher:
-            self.dispatcher.stop()
-        if self.ssh_server:
-            self.ssh_server.stop()
-        if self.analyzer:
-            self.analyzer.stop()
-        if self.web:
-            self.web.stop()
-        if self.real:
-            self.real.stop_event.set()
-        if self.dyn_auth:
-            self.dyn_auth.stop_event.set()
-        if self.dynbackends:
-            self.dynbackends.stop_all()
-        if self.synwatch:
-            self.synwatch.stop_event.set()
-        if self.metrics:
-            self.metrics.stop()
-        self.bus.stop()
+            for service in ("dispatcher", "ssh_server", "web", "metrics", "analyzer"):
+                component = getattr(self, service)
+                if component is not None:
+                    stop(service, component.stop)
+            for collector in (self.real, self.dyn_auth, self.synwatch):
+                if collector is not None:
+                    collector.stop_event.set()
+            if self._sweep_thread:
+                self._sweep_thread.join(timeout=2)
+            stop("sessions", self.sessions.close_all)
+            if self.dynbackends:
+                stop("dynamic backends", self.dynbackends.stop_all)
+        finally:
+            self.bus.stop()
