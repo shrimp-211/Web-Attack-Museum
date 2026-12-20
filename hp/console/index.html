@@ -30,6 +30,10 @@
   <button data-tab="evidence">取证</button>
 </nav>
 <main>
+  <div id="console-error" role="alert" hidden>
+    请求未完成，当前数据可能已过期。请重新加载后确认结果。
+    <button type="button" id="retry-tab" class="btn">重新加载当前页</button>
+  </div>
   <section id="tab-overview">
     <h2 class="page-heading">运行总览</h2>
     <p id="overview-error" role="alert" hidden></p>

@@ -302,6 +302,9 @@ class Console(unittest.TestCase):
         self.request("GET", "/api/events?limit=-1", 400, auth)
         self.request("GET", "/api/events?"+"x=1&"*65, 400, auth)
         self.request("POST", "/api/report", 413, dict(auth, **{"Content-Length": "1000001"}))
+        self.request("POST", "/api/report", 400, dict(auth, **{"Content-Type": "application/json"}),
+                     '{"campaign":[]}')
+        self.request("POST", "/api/analyze", 503, auth)
         self.core.reader.q.assert_not_called()
         for _ in range(30):
             self.request("POST", "/login", 401, body="token=wrong")

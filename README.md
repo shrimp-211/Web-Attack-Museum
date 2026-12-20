@@ -238,6 +238,8 @@ docker pull valkey/valkey:8.1-alpine
 python3 tests/smoke_profiles.py
 ```
 
+默认测试从宿主机直连容器 IP，并再次检查同名网络下的容器能否复用。部分无根 Docker 环境将网桥放在独立的网络命名空间中。此时可以运行 `python3 tests/smoke_profiles.py --internal-probe`，通过同一内部网络中的临时容器检查四个后端的响应。该模式无法验证宿主机到容器的可达性，部署前仍需在目标环境运行默认测试。
+
 新后端使用独立的 `hp-profile-<服务名>` internal 网络和只读根文件系统，无宿主目录挂载。
 同一服务的多个入口共享一个容器，NATS 客户端可以彼此通信。仅用于隔离的实验环境，勿接入业务数据。
 动态接入依赖现有 TCP 分发器和 Docker，启用后无需额外发布容器端口。
@@ -495,6 +497,23 @@ python3 tests/bench_console.py
 
 基准脚本使用 10 万条事件和 4 万条会话，跳过首次预热后取 7 次中位数。可传入另一份检出目录进行对比，例如 `python3 tests/bench_console.py ../baseline`。测量范围包括监控文本渲染（模拟后端探测）、未缓存总览及趋势查询、按类型读取 101 条预览的 SQL。批量写入仅测 SQLite，不包含事件哈希和日志写入，结果不能直接推算生产吞吐量。
 
+### 运行稳定性与回归验证
+
+- `python3 -m hp --test-port 80` 只在 `127.0.0.1` 的随机端口模拟目标 TCP 端口 80，实际地址见启动日志。测试使用临时配置和数据，不启动全端口转发、后台采集、动态容器、外部模型或管理控制台。按 Ctrl+C 退出后清理临时数据。
+- 关闭时先停止接入，再结束会话并排空写入队列。单条格式错误的记录计入写入失败和防护摘要。同批有效记录仍可保存。数据库锁、磁盘故障等批次错误仍会触发回滚和短暂限流。定期清理使用独立事务，保留天数为 0 时不清理。
+- 重启时从最近的完整 JSONL 记录继续写入。上一行因异常退出而截断时，保留原始字节并将新记录另起一行。完整性校验仍会报告检查范围内的损坏。启动时会为 `findings.dedupe` 建立索引，已有重复记录不会被删除。
+- 控制台在读取失败时提供提示。点击“重新加载当前页”只重新读取页面数据，避免重复执行写操作。监控渲染失败时返回 HTTP 503，5 秒后允许再次刷新。
+
+在项目根目录运行以下命令。完整测试依赖 Paramiko、cryptography、Flask、Node.js 和 Nginx。浏览器测试还需 Playwright 和 Chromium。
+
+```bash
+for test in tests/test_*_local.py; do python3 "$test" || exit 1; done
+python3 tests/selftest.py
+python3 tests/console_browser.py
+```
+
+本地脚本覆盖写入中断、并发关闭、异常数据、监控恢复、回环协议和控制台接口。浏览器测试在桌面和手机宽度检查全部导航页、接口故障恢复、分页、证据包下载和签名校验。测试使用临时数据库，模拟 Docker 和 Prometheus 状态接口以及凭据显示值。真实容器另用[第四节的冒烟测试](#新增的四个可选后端)验证。以上检查不涉及生产流量重定向、抓包或外部模型服务。
+
 ## 八、部署与迁移
 
 ```bash
@@ -535,7 +554,7 @@ docker logs -f hp-mssql                              # Babelfish TDS/SQL 日志
 docker logs -f hp-oracle                             # TNS JSONL 事件
 docker restart hp-core                               # 重启核心（保留数据卷）
 systemctl status hp-net hp-pcap ssh-admin            # nftables / PCAP / 管理 SSH
-/opt/honeypot/venv/bin/python -m tests.selftest      # 既有全量回归，本次未在本地验证
+/opt/honeypot/venv/bin/python /opt/honeypot/tests/selftest.py  # 使用临时数据和回环监听
 bash /opt/honeypot/scripts/install-backends.sh       # 重建/部署 49/1433/1521 后端
 bash /opt/honeypot/scripts/test-backends.sh          # 后端认证/查询/tnsping 冒烟
 bash /opt/honeypot/scripts/install-core-container.sh # 重建并重启 hp-core
