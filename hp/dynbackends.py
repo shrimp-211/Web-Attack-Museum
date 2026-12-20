@@ -160,20 +160,31 @@ class DynamicBackends:
         return subprocess.run(["docker"] + args, capture_output=True,
                               text=True, timeout=timeout)
 
+    @staticmethod
+    def _inspect_result(text: str) -> dict:
+        rows = json.loads(text)
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise ValueError("invalid Docker inspect response")
+        return rows[0]
+
     def _inspect(self, name: str) -> dict | None:
-        try:
-            out = self._docker(["inspect", name], timeout=10)
-            if out.returncode != 0:
+        # A network may have the same name. Never treat it as a stopped container.
+        out = self._docker(["container", "inspect", name], timeout=10)
+        if out.returncode:
+            if "no such container" in out.stderr.lower() or "no such object" in out.stderr.lower():
                 return None
-            data = json.loads(out.stdout)
-            return data[0] if data else None
-        except Exception:
-            return None
+            raise ValueError("container lookup failed")
+        info = self._inspect_result(out.stdout)
+        if not all(isinstance(info.get(key), dict) for key in ("Config", "State", "NetworkSettings")):
+            raise ValueError("incomplete container metadata")
+        if not isinstance(info["State"].get("Running"), bool):
+            raise ValueError("unknown container state")
+        return info
 
     def _ip(self, name: str) -> str:
         try:
             out = self._docker(
-                ["inspect", "-f",
+                ["container", "inspect", "-f",
                  "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name],
                 timeout=10)
             return out.stdout.strip() if out.returncode == 0 else ""
@@ -244,22 +255,28 @@ class DynamicBackends:
         name = self._name(service)
         insp = self._inspect(name)
         net = str(d.get("network", "hp-real"))
+        networks = insp["NetworkSettings"].get("Networks") if insp else {}
+        if not isinstance(networks, dict) or not isinstance(networks.get(net, {}), dict):
+            raise ValueError("invalid container network metadata")
+        host = networks.get(net, {}).get("IPAddress", "")
+        if not isinstance(host, str):
+            raise ValueError("invalid container address")
         if d.get("profile"):
             check = self._docker(["network", "inspect", net], timeout=10)
             if check.returncode:
                 self._docker(["network", "create", "--internal", net], timeout=15)
                 check = self._docker(["network", "inspect", net], timeout=10)
-            if check.returncode or not json.loads(check.stdout)[0].get("Internal"):
+            if check.returncode or self._inspect_result(check.stdout).get("Internal") is not True:
                 self.errors_total += 1
                 self._event("ERROR", service, {"action": "network_not_internal"})
                 return None
-            if insp and ((insp["Config"].get("Labels") or {}).get("hp.profile") != service
+            if insp and (not isinstance(insp["Config"].get("Labels"), dict)
+                         or insp["Config"]["Labels"].get("hp.profile") != service
                          or insp["Config"].get("Image") != d["image"]
-                         or set(insp["NetworkSettings"]["Networks"]) != {net}):
+                         or set(networks) != {net}):
                 self.errors_total += 1
                 self._event("ERROR", service, {"action": "profile_conflict"})
                 return None
-        host = (insp or {}).get("NetworkSettings", {}).get("Networks", {}).get(net, {}).get("IPAddress", "")
         running = bool(insp and insp.get("State", {}).get("Running"))
         if not running:
             with self.lock:
